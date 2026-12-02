@@ -27,6 +27,39 @@ RepoLens scans a repository, builds compact local indexes, and exposes code navi
 - 🔐 Sensitive files are blocked by default.
 - 🌍 Release binaries for Windows, Linux, and macOS.
 
+## Observed Context Reduction
+
+### Scope
+
+This CLI usage snapshot covers six local projects from November 16 through December 1, 2026 (UTC). It compares the estimated content returned by RepoLens reads with reading the complete files concerned.
+
+### Results
+
+| Measure | Observed value |
+| --- | ---: |
+| CLI reads logged | 274 |
+| Estimated complete-file content | 893,719 tokens |
+| Estimated content returned | 191,454 tokens |
+| Estimated net reduction | 702,265 tokens |
+| Estimated relative reduction | 78.6% |
+
+### Measurement Method
+
+The supplied measurements were collected from local `.repolens/usage.jsonl` files. For each event, token counts are estimated as `floor(number of bytes / 4)` and then summed.
+
+- Net reduction: `Σ tokens_raw_est − Σ tokens_out_est`
+- Relative reduction: `(Σ tokens_raw_est − Σ tokens_out_est) / Σ tokens_raw_est × 100`
+
+The CLI `gain` counter sums positive per-read savings and ignores overruns. For this snapshot, that yields 706,863 tokens, while the net balance is 702,265 tokens. The values differ because the net balance includes reads whose returned content exceeds the complete-file estimate.
+
+### Interpretation and Limits
+
+- The comparison is against reading the complete files concerned. It is not a controlled comparison with an agent already using targeted searches and reads.
+- These are estimates of returned content, not tokens actually billed.
+- The measurements support no conclusion about speed, answer quality, or how many reads were avoided.
+- The CLI scope may not include MCP usage.
+- The source usage logs are local and are not published in this repository, so these results cannot be reproduced from the repository alone.
+
 ## What AI Agents Can Do With RepoLens 🤖
 
 RepoLens gives an AI agent a fast map of your project before it starts editing.
