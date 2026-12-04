@@ -1,5 +1,16 @@
 # RepoLens 🔎
 
+<p align="center">
+  <a href="https://github.com/dandyArise/RepoLens/stargazers"><img src="https://img.shields.io/github/stars/dandyArise/RepoLens?style=flat-square" alt="GitHub stars"></a>
+  <img src="https://img.shields.io/github/languages/top/dandyArise/RepoLens?style=flat-square" alt="Primary language">
+  <img src="https://img.shields.io/github/last-commit/dandyArise/RepoLens?style=flat-square" alt="Last commit">
+</p>
+
+<p align="center">
+  <a href="#highlights">Highlights</a> ·
+  <a href="#observed-context-reduction">Observed Context Reduction</a>
+</p>
+
 Fast local codebase index for AI agents.
 
 RepoLens scans a repository, builds compact local indexes, and exposes code navigation tools through a CLI, an MCP stdio server, and a localhost HTTP API/UI. It is designed to be cross-platform from the start: Windows, Linux, macOS, and Unix-like environments.
