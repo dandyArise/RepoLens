@@ -279,8 +279,16 @@ fn extract_ts_like_symbols(
     Ok(symbols)
 }
 
-pub fn print_outline(index: &ProjectIndex, path: &Utf8PathBuf) {
-    for symbol in index.symbols.iter().filter(|symbol| symbol.path == *path) {
+/// Nested variables (locals inside functions or methods) are noise in an outline.
+pub fn is_local_variable(symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::Variable && symbol.column > 1
+}
+
+pub fn print_outline(index: &ProjectIndex, path: &Utf8PathBuf, all: bool) {
+    for symbol in outline(index, path)
+        .iter()
+        .filter(|symbol| all || !is_local_variable(symbol))
+    {
         println!(
             "{}:{}:{} {:?} {}",
             symbol.path, symbol.line, symbol.column, symbol.kind, symbol.name
@@ -301,7 +309,7 @@ pub fn outline(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<Symbol> {
     index
         .symbols
         .iter()
-        .filter(|symbol| symbol.path == *path)
+        .filter(|symbol| crate::index::same_path(&symbol.path, path))
         .cloned()
         .collect()
 }

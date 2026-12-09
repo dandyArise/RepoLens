@@ -47,6 +47,7 @@ fn source_files_targeted(
         .git_global(true)
         .git_exclude(true)
         .require_git(false)
+        .add_custom_ignore_filename(".repolensignore")
         .filter_entry(move |entry| {
             if target
                 .as_ref()
@@ -68,6 +69,9 @@ fn source_files_targeted(
         if !config.allow_sensitive && security::is_sensitive_path(entry.path()) {
             continue;
         }
+        if is_generated_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         if entry
             .metadata()
             .is_ok_and(|metadata| metadata.len() > config.max_file_size)
@@ -84,6 +88,25 @@ fn source_files_targeted(
 
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|byte| *byte == 0)
+}
+
+/// Minified or machine-written one-liners (bundles, JSON dumps): they flood search
+/// with multi-kilobyte lines and carry no navigable structure.
+pub fn looks_minified(bytes: &[u8]) -> bool {
+    if bytes.len() < 4096 {
+        return false;
+    }
+    let lines = bytes.iter().filter(|byte| **byte == b'\n').count() + 1;
+    bytes.len() / lines > 400
+}
+
+const GENERATED_SUFFIXES: &[&str] = &[".min.js", ".min.mjs", ".min.css", ".map"];
+
+fn is_generated_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    GENERATED_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 #[cfg(test)]
@@ -142,6 +165,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn skips_minified_generated_and_repolensignored_files() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(".repolensignore"), "gen/\n").unwrap();
+        fs::create_dir(temp.path().join("gen")).unwrap();
+        fs::write(temp.path().join("gen/schema.json"), "{}\n").unwrap();
+        fs::write(temp.path().join("app.min.js"), "x\n").unwrap();
+        fs::write(temp.path().join("app.js.map"), "{}\n").unwrap();
+        fs::write(temp.path().join("main.py"), "x = 1\n").unwrap();
+        let files = source_files(temp.path(), &Config::default()).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .filter_map(|path| path.file_name()?.to_str())
+            .collect();
+        assert_eq!(names, vec!["main.py"]);
+
+        assert!(super::looks_minified("x".repeat(5000).as_bytes()));
+        assert!(!super::looks_minified(
+            "short line\n".repeat(500).as_bytes()
+        ));
+        assert!(!super::looks_minified(b"{}"));
     }
 
     #[test]

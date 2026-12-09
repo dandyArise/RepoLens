@@ -65,7 +65,7 @@ pub fn deps_for_file(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<FileDeps> 
     index
         .deps
         .iter()
-        .filter(|deps| deps.path == *path)
+        .filter(|deps| crate::index::same_path(&deps.path, path))
         .cloned()
         .collect()
 }
@@ -136,6 +136,140 @@ pub fn resolve_relative_ts_js_imports(deps: &mut [FileDeps], files: &[FileEntry]
             }
         }
     }
+}
+
+/// Resolve Python `import a.b` / `from a.b import c` / `from . import c` to indexed
+/// files. Absolute modules resolve from the repository root (and a `src/` layout);
+/// relative ones from the importing file's package. A `from pkg import sub` whose
+/// `sub` is itself a module resolves to that submodule.
+pub fn resolve_python_imports(deps: &mut [FileDeps], files: &[FileEntry]) {
+    let by_path: BTreeMap<String, (Utf8PathBuf, FileId)> = files
+        .iter()
+        .map(|file| (slash_path(&file.path), (file.path.clone(), file.id)))
+        .collect();
+
+    for file_deps in deps {
+        let importer_dir = slash_path(&file_deps.path)
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        for import in &mut file_deps.imports {
+            if !matches!(
+                import.kind,
+                ImportKind::PythonImport | ImportKind::PythonFromImport
+            ) {
+                continue;
+            }
+            import.resolved_path = None;
+            import.resolved_file_id = None;
+            let (module, names) = split_python_import(&import.module, &import.kind);
+            if let Some((path, id)) =
+                resolve_python_module(&importer_dir, &module, &names, &by_path)
+            {
+                import.resolved_path = Some(path);
+                import.resolved_file_id = Some(id);
+            }
+        }
+    }
+}
+
+fn slash_path(path: &Utf8Path) -> String {
+    path.as_str().replace('\\', "/")
+}
+
+/// Returns the module (first one for `import a, b`) and the imported names of a
+/// `from` statement.
+fn split_python_import(text: &str, kind: &ImportKind) -> (String, Vec<String>) {
+    let clean = |part: &str| {
+        part.split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches(|ch| ch == '(' || ch == ')' || ch == ',')
+            .to_string()
+    };
+    match kind {
+        ImportKind::PythonFromImport => {
+            let (module, rest) = text.split_once(" import").unwrap_or((text, ""));
+            let names = rest
+                .replace(['(', ')', '\n', '\r', '\\'], " ")
+                .split(',')
+                .map(clean)
+                .filter(|name| !name.is_empty() && name != "*")
+                .collect();
+            (module.trim().to_string(), names)
+        }
+        _ => (
+            clean(text.split(',').next().unwrap_or_default()),
+            Vec::new(),
+        ),
+    }
+}
+
+fn resolve_python_module(
+    importer_dir: &str,
+    module: &str,
+    names: &[String],
+    by_path: &BTreeMap<String, (Utf8PathBuf, FileId)>,
+) -> Option<(Utf8PathBuf, FileId)> {
+    let dots = module.chars().take_while(|ch| *ch == '.').count();
+    let dotted = &module[dots..];
+    if dotted
+        .split('.')
+        .any(|part| !part.is_empty() && !part.chars().all(|ch| ch == '_' || ch.is_alphanumeric()))
+    {
+        return None;
+    }
+    let rel = dotted.replace('.', "/");
+
+    let mut bases = Vec::new();
+    if dots > 0 {
+        let mut base = importer_dir.to_string();
+        for _ in 1..dots {
+            base = base.rsplit_once('/').map(|(dir, _)| dir.to_string())?;
+            if base.is_empty() {
+                return None;
+            }
+        }
+        bases.push(base);
+    } else {
+        if rel.is_empty() {
+            return None;
+        }
+        bases.push(String::new());
+        bases.push("src".to_string());
+    }
+
+    let join = |base: &str, rest: &str| {
+        [base, rest]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    for base in &bases {
+        let module_path = join(base, &rel);
+        for name in names {
+            let sub = join(&module_path, name);
+            for candidate in [format!("{sub}.py"), format!("{sub}/__init__.py")] {
+                if let Some(hit) = by_path.get(&candidate) {
+                    return Some(hit.clone());
+                }
+            }
+        }
+        if module_path.is_empty() {
+            continue;
+        }
+        for candidate in [
+            format!("{module_path}.py"),
+            format!("{module_path}/__init__.py"),
+        ] {
+            if let Some(hit) = by_path.get(&candidate) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    None
 }
 
 fn flatten_graph(graph: BTreeMap<FileId, BTreeSet<FileId>>) -> BTreeMap<FileId, Vec<FileId>> {
@@ -764,7 +898,8 @@ mod tests {
     use super::{
         FileDeps, ImportKind, ImportRef, build_graph, extract_c_like_deps, extract_c_sharp_deps,
         extract_go_deps, extract_java_deps, extract_php_deps, extract_python_deps,
-        extract_ruby_deps, extract_rust_deps, extract_ts_like_deps, resolve_relative_ts_js_imports,
+        extract_ruby_deps, extract_rust_deps, extract_ts_like_deps, resolve_python_imports,
+        resolve_relative_ts_js_imports,
     };
 
     #[test]
@@ -803,6 +938,47 @@ mod tests {
                 .iter()
                 .any(|i| i.module == "./y" && i.kind == ImportKind::CommonJsRequire)
         );
+    }
+
+    #[test]
+    fn resolves_python_package_imports_and_reverse_dependencies() {
+        let files = vec![
+            file(0, "ask.py"),
+            file(1, "model/__init__.py"),
+            file(2, "model/config.py"),
+            file(3, "model/gpt.py"),
+            file(4, "evaluate/run.py"),
+            file(5, "model/sub/__init__.py"),
+        ];
+        let mut deps = vec![
+            extract_python_deps(
+                0,
+                &Utf8PathBuf::from("ask.py"),
+                "import torch\nfrom model.gpt import GPT\nimport model.config as c\n",
+            )
+            .unwrap(),
+            extract_python_deps(
+                4,
+                &Utf8PathBuf::from("evaluate\\run.py"),
+                "from model import gpt, config\nfrom model import Thing\n",
+            )
+            .unwrap(),
+            extract_python_deps(
+                5,
+                &Utf8PathBuf::from("model/sub/__init__.py"),
+                "from .. import config\nfrom ..gpt import GPT\n",
+            )
+            .unwrap(),
+        ];
+        resolve_python_imports(&mut deps, &files);
+        let resolved = |d: &FileDeps| -> Vec<Option<crate::index::FileId>> {
+            d.imports.iter().map(|i| i.resolved_file_id).collect()
+        };
+        assert_eq!(resolved(&deps[0]), vec![None, Some(3), Some(2)]);
+        assert_eq!(resolved(&deps[1]), vec![Some(3), Some(1)]);
+        assert_eq!(resolved(&deps[2]), vec![Some(2), Some(3)]);
+        let (_, reverse) = build_graph(&deps);
+        assert_eq!(reverse.get(&3), Some(&vec![0, 4, 5]));
     }
 
     #[test]

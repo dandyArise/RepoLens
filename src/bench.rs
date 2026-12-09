@@ -211,6 +211,7 @@ fn measure_cli(index: &ProjectIndex, query: &str, report: &mut CliComparison) ->
     let mut repolens = Command::new(std::env::current_exe()?);
     repolens.current_dir(index.root.as_std_path()).args([
         "search",
+        "--raw",
         "--limit",
         &usize::MAX.to_string(),
         "--",

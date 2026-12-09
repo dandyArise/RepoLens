@@ -53,9 +53,15 @@ fn main() -> Result<()> {
             let index = snapshot::load_or_build(&root)?;
             snapshot::print_info(&index);
         }
-        Command::Search { query, root, limit } => {
+        Command::Search {
+            query,
+            root,
+            limit,
+            glob,
+            raw,
+        } => {
             let index = snapshot::load_or_build(&root)?;
-            search::search(&index, &query, limit)?;
+            search::search(&index, &query, limit, &search::SearchOptions { glob, raw })?;
         }
         Command::Word { word, root, limit } => {
             let index = snapshot::load_or_build(&root)?;
@@ -99,9 +105,9 @@ fn main() -> Result<()> {
         Command::Serve { root, host, port } => {
             http::serve(&root, &host, port)?;
         }
-        Command::Outline { path, root } => {
+        Command::Outline { path, root, all } => {
             let index = snapshot::load_or_build(&root)?;
-            symbols::print_outline(&index, &path);
+            symbols::print_outline(&index, &path, all);
         }
         Command::Symbol { name, root, limit } => {
             let index = snapshot::load_or_build(&root)?;

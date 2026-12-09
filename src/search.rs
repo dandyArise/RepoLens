@@ -16,25 +16,90 @@ pub struct SearchHit {
     pub text: String,
 }
 
-pub fn search(index: &ProjectIndex, query: &str, limit: usize) -> Result<()> {
-    for hit in search_hits(index, query, limit)? {
+/// Longest line text returned for a hit; longer lines are clipped around the match.
+const MAX_HIT_CHARS: usize = 240;
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    /// Only search paths matching this glob (e.g. `*.py`, `src/**/*.rs`).
+    pub glob: Option<String>,
+    /// Index order and full lines, with no ranking or clipping (byte-exact with rg).
+    pub raw: bool,
+}
+
+pub fn search(
+    index: &ProjectIndex,
+    query: &str,
+    limit: usize,
+    options: &SearchOptions,
+) -> Result<()> {
+    for hit in search_hits_impl(index, query, limit, false, options)? {
         println!("{}:{}: {}", hit.path, hit.line, hit.text);
     }
     Ok(())
 }
 
 pub fn search_hits(index: &ProjectIndex, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    search_hits_impl(index, query, limit, false)
+    search_hits_impl(index, query, limit, false, &SearchOptions::default())
 }
 
 // Persistent servers amortize worker-pool startup over requests. One-shot CLI
 // searches stay sequential rather than paying that startup cost every time.
+#[cfg(test)]
 pub fn search_hits_parallel(
     index: &ProjectIndex,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    search_hits_impl(index, query, limit, true)
+    search_hits_parallel_with(index, query, limit, &SearchOptions::default())
+}
+
+pub fn search_hits_parallel_with(
+    index: &ProjectIndex,
+    query: &str,
+    limit: usize,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>> {
+    search_hits_impl(index, query, limit, true, options)
+}
+
+/// Source code first, then docs/config, then data dumps; stable within a tier.
+fn file_tier(path: &str) -> u8 {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" | "jsonl" | "csv" | "tsv" | "lock" | "svg" | "xml" | "txt" | "log" => 2,
+        "md" | "mdx" | "rst" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "html" | "css" => 1,
+        _ => 0,
+    }
+}
+
+fn clip_line(line: &str, needle: &str) -> String {
+    let line = line.trim();
+    if line.chars().count() <= MAX_HIT_CHARS {
+        return line.to_string();
+    }
+    let lower = line.to_lowercase();
+    // Byte offsets of `lower` only map onto `line` when lowercasing kept lengths.
+    let at = if lower.len() == line.len() {
+        lower.find(needle).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut start = at.saturating_sub(MAX_HIT_CHARS / 3);
+    while !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let body: String = line[start..].chars().take(MAX_HIT_CHARS).collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if start + body.len() < line.len() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{prefix}{body}{suffix}")
 }
 
 fn search_hits_impl(
@@ -42,9 +107,32 @@ fn search_hits_impl(
     query: &str,
     limit: usize,
     parallel: bool,
+    options: &SearchOptions,
 ) -> Result<Vec<SearchHit>> {
     let config = Config::load(index.root.as_std_path())?;
-    let candidates = candidate_files(index, query);
+    let mut candidates = candidate_files(index, query);
+    if let Some(glob) = &options.glob {
+        let matcher = globset::GlobBuilder::new(glob)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| anyhow::anyhow!("invalid glob {glob:?}: {err}"))?
+            .compile_matcher();
+        let file_name_only = !glob.contains('/');
+        candidates.retain(|&id| {
+            index.file_by_id(id).is_some_and(|file| {
+                let path = file.path.as_str().replace('\\', "/");
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                matcher.is_match(&path) || (file_name_only && matcher.is_match(name))
+            })
+        });
+    }
+    if !options.raw {
+        candidates.sort_by_key(|&id| {
+            index
+                .file_by_id(id)
+                .map_or(u8::MAX, |file| file_tier(file.path.as_str()))
+        });
+    }
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
     // Keep short interactive searches lazy. Large result sets can scan files
@@ -70,19 +158,26 @@ fn search_hits_impl(
             }
             hits.extend(batch?.into_iter().take(limit - hits.len()));
         }
-        return Ok(hits);
-    }
-    for id in candidates {
-        if hits.len() >= limit {
-            break;
+    } else {
+        for id in candidates {
+            if hits.len() >= limit {
+                break;
+            }
+            hits.extend(search_file(
+                index,
+                id,
+                &config,
+                &needle,
+                limit - hits.len(),
+            )?);
         }
-        hits.extend(search_file(
-            index,
-            id,
-            &config,
-            &needle,
-            limit - hits.len(),
-        )?);
+    }
+    if !options.raw {
+        for hit in &mut hits {
+            if hit.text.len() > MAX_HIT_CHARS {
+                hit.text = clip_line(&hit.text, &needle);
+            }
+        }
     }
     Ok(hits)
 }
@@ -259,6 +354,51 @@ mod tests {
                 assert_eq!(actual, expected, "query={query:?}, limit={limit}");
             }
         }
+    }
+
+    #[test]
+    fn ranks_code_first_filters_by_glob_and_clips_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a_data.json"),
+            format!(
+                "{{\"k\": \"{} attention {}\"}}\n",
+                "x".repeat(500),
+                "y".repeat(500)
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b_notes.md"), "attention notes\n").unwrap();
+        std::fs::write(
+            dir.path().join("c_model.py"),
+            "def attention():\n    pass\n",
+        )
+        .unwrap();
+        let index = ProjectIndex::build(dir.path()).unwrap();
+
+        let ranked = super::search_hits(&index, "attention", 10).unwrap();
+        let paths: Vec<_> = ranked.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(paths, vec!["c_model.py", "b_notes.md", "a_data.json"]);
+        let clipped = &ranked[2].text;
+        assert!(clipped.contains("attention"));
+        assert!(clipped.starts_with('…') && clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= super::MAX_HIT_CHARS + 2);
+
+        let raw = super::SearchOptions {
+            raw: true,
+            ..Default::default()
+        };
+        let raw_hits = super::search_hits_parallel_with(&index, "attention", 10, &raw).unwrap();
+        assert_eq!(raw_hits[0].path, "a_data.json");
+        assert!(raw_hits[0].text.len() > 1000);
+
+        let py = super::SearchOptions {
+            glob: Some("*.py".into()),
+            ..Default::default()
+        };
+        let only_py = super::search_hits_parallel_with(&index, "attention", 10, &py).unwrap();
+        assert_eq!(only_py.len(), 1);
+        assert_eq!(only_py[0].path, "c_model.py");
     }
 
     #[test]

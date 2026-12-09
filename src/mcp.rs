@@ -469,8 +469,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_search",
-            "Search indexed content.",
-            schema(json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 0}})).required(["query"]),
+            "Case-insensitive text search of indexed content. Code ranks before docs and data; long lines are clipped around the match. Use glob (e.g. '*.py', 'src/**/*.rs') to restrict paths.",
+            schema(json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 0}, "glob": {"type": "string"}})).required(["query"]),
         ),
         tool(
             "repolens_word",
@@ -489,8 +489,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_outline",
-            "Return symbols in one indexed file.",
-            schema(json!({"path": {"type": "string"}})).required(["path"]),
+            "Return symbols in one indexed file. Variables nested in functions are omitted unless all is true.",
+            schema(json!({"path": {"type": "string"}, "all": {"type": "boolean"}})).required(["path"]),
         ),
         tool(
             "repolens_symbol",
@@ -633,7 +633,15 @@ fn search_tool(state: &mut ServerState, args: &Value) -> Result<Vec<search::Sear
     let index = state.index_for_args(args)?;
     let query = get_str(args, "query")?;
     let limit = get_usize(args, "limit")?.unwrap_or(20);
-    search::search_hits_parallel(index, query, limit)
+    let options = search::SearchOptions {
+        glob: args
+            .get("glob")
+            .and_then(Value::as_str)
+            .filter(|glob| !glob.is_empty())
+            .map(str::to_string),
+        raw: false,
+    };
+    search::search_hits_parallel_with(index, query, limit, &options)
 }
 
 fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Result<Value> {
@@ -727,7 +735,12 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
         "repolens_outline" => {
             let index = state.index_for_args(&args)?;
             let path = Utf8PathBuf::from(get_str(&args, "path")?);
-            json!(symbols::outline(index, &path))
+            let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let mut outline = symbols::outline(index, &path);
+            if !all {
+                outline.retain(|symbol| !symbols::is_local_variable(symbol));
+            }
+            json!(outline)
         }
         "repolens_symbol" => {
             let index = state.index_for_args(&args)?;

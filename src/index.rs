@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +17,19 @@ use crate::symbols::{self, Symbol};
 
 pub type FileId = u32;
 pub type SymbolId = u32;
+/// Repository-relative paths are equal regardless of `/` vs `\` separators, so
+/// `model/gpt.py` finds a file indexed on Windows as `model\gpt.py`.
+pub fn same_path(a: &Utf8Path, b: &Utf8Path) -> bool {
+    a == b
+        || (a.as_str().len() == b.as_str().len()
+            && a.as_str()
+                .bytes()
+                .zip(b.as_str().bytes())
+                .all(|(x, y)| x == y || (matches!(x, b'/' | b'\\') && matches!(y, b'/' | b'\\'))))
+}
+
 // Increment when persisted indexing semantics change, even if the layout does not.
-pub const INDEX_VERSION: u32 = 9;
+pub const INDEX_VERSION: u32 = 10;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectIndex {
@@ -92,6 +103,7 @@ impl ProjectIndex {
 
         files.sort_by(|a, b| a.path.cmp(&b.path));
         deps::resolve_relative_ts_js_imports(&mut deps_list, &files);
+        deps::resolve_python_imports(&mut deps_list, &files);
         let (deps_forward, deps_reverse) = deps::build_graph(&deps_list);
         let symbols_by_name = index_symbols_by_name(&symbol_list);
         Ok(Self {
@@ -114,7 +126,10 @@ impl ProjectIndex {
     }
 
     pub fn file_by_path(&self, path: &Utf8PathBuf) -> Option<&FileEntry> {
-        self.files.iter().find(|file| file.path == *path)
+        self.files
+            .iter()
+            .find(|file| file.path == *path)
+            .or_else(|| self.files.iter().find(|file| same_path(&file.path, path)))
     }
 
     pub fn refresh_file(&mut self, path: &Utf8PathBuf) -> Result<()> {
@@ -148,7 +163,7 @@ impl ProjectIndex {
             .unwrap_or_else(|| self.files.iter().map(|file| file.id).max().unwrap_or(0) + 1);
         let bytes =
             fs::read(&full_path).with_context(|| format!("failed to read {}", full_path))?;
-        if scanner::looks_binary(&bytes) {
+        if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
             return self.remove_file(path);
         }
 
@@ -215,6 +230,7 @@ impl ProjectIndex {
     fn rebuild_derived_indexes(&mut self) {
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
         deps::resolve_relative_ts_js_imports(&mut self.deps, &self.files);
+        deps::resolve_python_imports(&mut self.deps, &self.files);
         let (deps_forward, deps_reverse) = deps::build_graph(&self.deps);
         self.deps_forward = deps_forward;
         self.deps_reverse = deps_reverse;
@@ -251,7 +267,7 @@ fn extract_symbols(id: FileId, path: &Utf8PathBuf, text: &str) -> Result<Vec<Sym
 
 fn index_source_file(root: &Utf8PathBuf, id: FileId, path: &Path) -> Result<Option<IndexedFile>> {
     let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    if scanner::looks_binary(&bytes) {
+    if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
         return Ok(None);
     }
 
