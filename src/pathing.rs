@@ -47,6 +47,72 @@ pub fn resolve_in_root(root: &Utf8Path, path: &Utf8Path) -> Result<(Utf8PathBuf,
     }
 }
 
+/// Case- and separator-insensitive (on Windows) identity of a project root.
+pub fn root_key(root: &str) -> String {
+    let key = root.replace('\\', "/").trim_end_matches('/').to_owned();
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
+}
+
+/// Markers that make a directory a repository root (version control or RepoLens itself).
+const STRONG_PROJECT_MARKERS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".repolens",
+    ".repolensrc.toml",
+];
+/// Package manifests: a project root when no repository marker is found above.
+const WEAK_PROJECT_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "Gemfile",
+    "CMakeLists.txt",
+    "deno.json",
+];
+
+/// Finds the project containing `start`: the nearest ancestor (or `start`
+/// itself) holding a repository marker, else the nearest holding a package
+/// manifest. Never returns the user's home directory or a filesystem root.
+pub fn detect_project_root(start: &Path) -> Option<std::path::PathBuf> {
+    let start = dunce::canonicalize(start).ok()?;
+    let has_any = |dir: &Path, markers: &[&str]| markers.iter().any(|m| dir.join(m).exists());
+    let nearest = |markers: &[&str]| {
+        start
+            .ancestors()
+            .find(|dir| has_any(dir, markers))
+            .map(Path::to_path_buf)
+    };
+    nearest(STRONG_PROJECT_MARKERS)
+        .filter(|root| !is_too_broad_root(root))
+        .or_else(|| nearest(WEAK_PROJECT_MARKERS).filter(|root| !is_too_broad_root(root)))
+}
+
+/// A filesystem root or the home directory is never indexed as a project.
+pub fn is_too_broad_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let home = crate::init::home_dir();
+    match (dunce::canonicalize(path), dunce::canonicalize(&home)) {
+        (Ok(path), Ok(home)) => {
+            root_key(&path.to_string_lossy()) == root_key(&home.to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
 fn is_absolute_path(path: &Utf8Path) -> bool {
     path.is_absolute() || is_windows_absolute_path(path.as_str())
 }

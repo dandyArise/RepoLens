@@ -34,7 +34,9 @@ RepoLens scans a repository, builds compact local indexes, and exposes code navi
 - 👀 Watch mode with incremental updates and change tracking.
 - Isolated MCP file events update only the affected files, checking eligibility through a pruned traversal with the same ignore and security rules as a full scan. Startup, polling, directory events and ignore-rule changes retain full reconciliation.
 - MCP workspaces automatically watch source changes: queued edits are applied before the next tool call, including creation, deletion, renames and ignore-rule changes. Startup reconciles files changed while the server was stopped. Unchanged requests reuse the in-memory index; MCP updates do not rewrite snapshots. Watchers are released when a workspace leaves the cache. If native watching fails, MCP falls back to a scan on requests at most every two seconds. Inherited ignore-file changes are checked every two seconds on requests. Filesystem notifications are asynchronous: a request issued immediately after a write may precede its notification; subsequent calls apply the queued change without a manual `index` command.
-- 🧰 Auto-config for Codex, Claude Desktop, and Cursor.
+- 🧰 Auto-config for Codex, Claude Desktop, and Cursor: one global MCP entry serves every project.
+- 📊 `gain` estimates savings for every tool (read, search, outline, symbol, ...), per project or across all of them.
+- 🧹 `doctor` lists, and with `--fix` removes, indexes and MCP entries of deleted or long-unused projects.
 - 🔐 Sensitive files are blocked by default.
 - 🌍 Release binaries for Windows, Linux, and macOS.
 
@@ -158,18 +160,24 @@ Defaults:
 - checksums are verified before copying the binary
 - supported assets: Windows x86_64, Linux x86_64/arm64, macOS x86_64/arm64
 
-Then open a project folder and activate RepoLens for your AI client:
+Then activate RepoLens once for your AI clients:
 
 ```powershell
-repolens init . --target codex
+repolens init --target all
 ```
 
-Here `.` means the current project folder. You can run the same command in any other repository when you want RepoLens there too. Codex registrations are project-specific: every repository gets a stable `repolens_<project>_<hash>` MCP server entry, and registering another repository does not replace the previous one.
+This writes **one** global entry per client (`repolens mcp`, without a folder). The server finds the project from the folder the client starts it in, or from the `root` argument of each tool call, and indexes a project the first time it is used. There is nothing to run per project. Older per-project Codex entries (`repolens_<project>_<hash>`) are replaced by the global `[mcp_servers.repolens]` entry; their settings (timeouts, tool approvals) are kept.
 
-Use all supported clients:
+For Claude Code, register the same global server at user scope:
 
 ```powershell
-repolens init . --target all
+claude mcp add --scope user repolens -- repolens mcp
+```
+
+To pin one client entry to a single repository as before, add `--pin`:
+
+```powershell
+repolens init . --target codex --pin
 ```
 
 Check or disable later:
@@ -179,7 +187,7 @@ repolens mcp-status --target all
 repolens disable --target codex
 ```
 
-For Codex, `mcp-status` reports how many RepoLens projects are registered. `disable --target codex` removes all RepoLens project entries while preserving unrelated MCP servers.
+For Codex, `mcp-status` reports `enabled (global)` and, if any remain, the number of pinned projects. `disable --target codex` removes every RepoLens entry (global and pinned) while preserving unrelated MCP servers.
 
 ## Troubleshooting 🧯
 
@@ -199,31 +207,30 @@ If it still fails, run with the full path:
 
 ### I installed it, but the AI client does not see RepoLens
 
-Run `init` from the project folder. Restart the AI client only if the
-`repolens_*` tools are not loaded yet:
+Run `init` once, then restart the AI client if the `repolens_*` tools are not
+loaded yet:
 
 ```powershell
-cd <your-project-folder>
-repolens init . --target codex
+repolens init --target codex
 repolens mcp-status --target codex
 ```
 
 For all supported clients:
 
 ```powershell
-repolens init . --target all
+repolens init --target all
 repolens mcp-status --target all
 ```
 
+If a tool answers `workspace root is required`, the client did not start the
+server inside a project: pass `root` (or `workspaceRoot`) with the project
+folder in the tool call.
+
 ### I ran `init` from the wrong folder
 
-Each Codex project is registered independently. Disable all RepoLens Codex entries, then initialize only the projects you want to keep:
-
-```powershell
-repolens disable --target codex
-cd <correct-project-folder>
-repolens init . --target codex
-```
+The global entry does not depend on the folder. Only `--pin` registrations do:
+run `repolens init --target codex` to replace them with the global entry, or
+`repolens doctor --fix` to remove pinned entries whose folder no longer exists.
 
 ### Disable RepoLens without uninstalling it
 
@@ -260,18 +267,19 @@ REPOLENS_ACTION=uninstall sh install/install.sh
 
 RepoLens can register itself as an MCP server for Codex, Claude Desktop, and Cursor.
 
-From the repository you want to index:
+Register the global server once (from any folder):
 
 ```powershell
-repolens init . --target all
+repolens init --target all
 ```
 
 Configure one client only:
 
 ```powershell
-repolens init . --target codex
-repolens init . --target claude
-repolens init . --target cursor
+repolens init --target codex
+repolens init --target claude
+repolens init --target cursor
+claude mcp add --scope user repolens -- repolens mcp   # Claude Code
 ```
 
 Check or remove the MCP registration without uninstalling the binary:
@@ -287,8 +295,19 @@ repolens disable --target all
 On the first registration, restart your AI client so it receives a `repolens` MCP server that runs:
 
 ```text
-repolens mcp <repo-root>
+repolens mcp
 ```
+
+How the project is chosen for each tool call:
+
+1. the `root` (or `workspaceRoot`) argument of the call, when present: a sub-folder resolves to its repository;
+2. otherwise the project of the previous call in this session;
+3. otherwise the project containing the folder the client started the server in (nearest `.git`, `.hg`, `.svn`, `.jj`, `.repolens` or `.repolensrc.toml`, else the nearest `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, ...).
+
+A project without an index is indexed on first use. A drive root or your home
+folder is never indexed. Set `REPOLENS_MCP_STRICT=1` to restore the older
+behavior where only registered roots (pinned entries and `REPOLENS_MCP_ROOTS`)
+can be opened.
 
 For best results in agent workflows, add RepoLens-first instructions to your project instructions:
 
@@ -299,11 +318,9 @@ Use RepoLens MCP tools before shell-based repository exploration when the
 `repolens_*` tools are available.
 
 First call `repolens_status` and confirm that `root` is the current repository.
-If the root is wrong or stale, do not rely on RepoLens results for the task.
-Run `repolens init . --target codex` from the correct project root, then retry
-`repolens_status` with that root. A running RepoLens server reloads Codex
-registrations automatically; restart Codex only if the tools are absent or the
-client is still using an older RepoLens binary.
+If the root is wrong or missing, call it again with `root` set to the project
+folder: the server indexes that project on demand. Restart the client only if
+the tools are absent.
 
 Prefer:
 - `repolens_status` to verify the attached repository root.
@@ -321,16 +338,13 @@ Prefer:
 Use normal shell/project commands for build, lint, tests, git, runtime logs,
 generated output, and exact live filesystem state after recent edits.
 
-For a new project:
-1. Run `repolens index .` to build the local index.
-2. Run `repolens init . --target codex` to register the project with Codex.
-3. If the `repolens_*` tools are not loaded yet, restart Codex once. An existing
-   RepoLens transport can use newly registered project roots without a restart.
+A new project needs no setup: the first RepoLens call indexes it. Run
+`repolens index .` only to rebuild an index from scratch.
 ```
 
 `index` and `init` do different jobs: `repolens index .` builds or refreshes
-the local `.repolens` index, while `repolens init . --target codex` writes the
-MCP registration for the current project root.
+the local `.repolens` index, while `repolens init --target codex` writes the
+single global MCP registration (once per machine).
 
 ## Install From Source 🛠️
 
@@ -622,14 +636,71 @@ The former ambiguous `rg_ms` JSON field is replaced by `cli_comparison`.
 
 ### `gain`
 
-Summarizes estimated context savings from local `read` and `smart` usage logs.
+Summarizes **estimated** context savings for every RepoLens tool: `read`,
+`search`, `outline`, `symbol`, `word`, `deps`, `rdeps`, `tree`, `smart`, and
+the MCP-only tools (`status`, `snapshot`, `changes`, `edit`, `switch_workspace`).
+MCP calls and CLI calls are both logged; a `repolens_bundle` is logged per
+operation.
 
 ```powershell
-repolens gain .
-repolens gain . --format json
+repolens gain .                      # this project, all time
+repolens gain . --since 7d           # last 7 days (s, m, h, d, w)
+repolens gain --all                  # every known project: total, per tool, per project
+repolens gain --all --since 7d --format json
 ```
 
-Token counts are estimates based on local byte counts. `gain` separates savings sources such as line ranges, byte caps, compact reads, aggressive reads, and smart summaries. If no usage log exists, RepoLens prints a short message and exits successfully.
+Each call appends one line to `<project>/.repolens/usage.jsonl` with the tool,
+the bytes RepoLens returned, and a "without RepoLens" baseline:
+
+| Tool | Baseline ("without RepoLens") |
+| --- | --- |
+| `read`, `outline`, `deps`, `smart` | the whole file |
+| `search` | the output of the equivalent `rg -n <query>` (all matches, full lines, same glob) |
+| `symbol`, `word` | the output of `rg -nw <name>` |
+| `rdeps` | the output of `rg -nw <module name>` |
+| `tree` | the list of every indexed file (`rg --files`) |
+| `status`, `snapshot`, `changes`, `edit`, `switch_workspace` | none: counted, with zero savings |
+
+These are estimates, not measurements: tokens are bytes / 4, and the baseline
+models one plausible way to get the same answer without RepoLens. Savings are
+counted per call and never go below zero (a call that returns more than its
+baseline saves nothing). `--all` reads the usage logs of the projects in
+`~/.repolens/registry.json` and of the projects pinned in Codex/Claude configs.
+Logs written by older versions (`read` and `smart` only) are still read. Set
+`REPOLENS_USAGE=off` to stop logging. If no usage log exists, RepoLens prints a
+short message and exits successfully.
+
+### `doctor`
+
+Lists what RepoLens no longer needs, and removes it only with `--fix`:
+
+- indexes (`<project>/.repolens/index.json`, `index.bin`) and registry entries of projects whose folder is gone, or unused for more than `--days` days (90 by default);
+- RepoLens MCP entries pinned to such a project in Codex (`config.toml`), Claude Desktop (`claude_desktop_config.json`) and Claude Code (`~/.claude.json`, user and per-project `mcpServers`).
+
+```powershell
+repolens doctor                 # report only, changes nothing
+repolens doctor --days 30
+repolens doctor --fix           # remove; each changed config is backed up first
+repolens doctor --format json
+```
+
+"Last used" is the latest of the registry date and the modification time of
+the project's usage log and index. A project with no recorded activity is never
+reported as unused. Before changing a config, `--fix` copies it to
+`<file>.bak-YYYYMMDDTHHMMSSZ` next to it; only the stale RepoLens entries are
+removed, everything else (other servers, comments, key order) is kept. The
+usage log (`usage.jsonl`) is kept so `gain` history survives. The global entry
+(`repolens mcp` without a folder) is never removed. A config that cannot be
+parsed is reported and left untouched.
+
+To run the report automatically, start the server with `repolens mcp
+--doctor-on-start` (or set `REPOLENS_DOCTOR_ON_START=1`): it runs `doctor`
+without `--fix` in the background and appends the result to
+`~/.repolens/logs/mcp.log` (one summary line also goes to stderr).
+
+RepoLens keeps its own global files in `~/.repolens` (override with
+`REPOLENS_HOME`): `registry.json` (projects and last use) and `logs/`. The
+per-project index format is unchanged.
 
 ### `self-update`
 
@@ -673,8 +744,14 @@ Inserted or replacement content without a final newline is separated from any fo
 Starts the MCP stdio server.
 
 ```powershell
-repolens mcp .
+repolens mcp                      # global: one server for every project
+repolens mcp .                    # pinned to one repository
+repolens mcp --doctor-on-start    # also log a doctor report at startup
 ```
+
+Without a folder, the project comes from the client's working folder or from
+each call's `root` argument, and is indexed on first use (see
+[Use With AI Agents](#use-with-ai-agents-)).
 
 ### `serve`
 
@@ -727,11 +804,12 @@ repolens hot . --limit 10
 Writes MCP configuration for supported clients. `enable` is an explicit alias for the same operation.
 
 ```powershell
-repolens init . --target all
-repolens init . --target codex
-repolens init . --target claude
-repolens init . --target cursor
-repolens enable . --target codex
+repolens init --target all               # one global entry per client
+repolens init --target codex
+repolens init --target claude
+repolens init --target cursor
+repolens init . --target codex --pin     # one entry pinned to this repository
+repolens enable --target codex
 ```
 
 Current targets:
@@ -742,17 +820,25 @@ Current targets:
   - macOS/Linux fallback: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Cursor: `~/.cursor/mcp.json`
 
-`init` registers the current `repolens` executable with:
+By default `init` registers the current `repolens` executable once per client:
 
-```text
-repolens mcp <repo-root>
+```toml
+[mcp_servers.repolens]
+command = "C:\\Users\\me\\bin\\repolens.exe"
+args = ["mcp"]
+enabled = true
 ```
 
-For Claude Desktop and Cursor, the global registration starts with `repolens mcp <repo-root>` so the initialized repository is immediately available. Reinitializing selects another repository. Additional allowed roots can be selected dynamically with `repolens_switch_workspace` or by passing `workspaceRoot` to a tool call. Codex keeps one entry per repository so its project roots remain explicit.
+For Claude Desktop and Cursor the entry is `mcpServers.repolens` with
+`"args": ["mcp"]`. Running the global `init --target codex` replaces the
+per-project Codex entries written by older versions (their settings are carried
+over to the global entry). Unrelated MCP servers, comments, and formatting in
+`config.toml` are preserved, and a `.bak` copy is written first.
 
-Codex uses one stable MCP entry per repository. A legacy `[mcp_servers.repolens]` entry is migrated automatically to the project-specific naming scheme the next time `init --target codex` runs. Existing project registrations, unrelated MCP servers, comments, and formatting in `config.toml` are preserved.
-
-Example with two repositories:
+With `--pin`, `init` keeps the previous behavior: `repolens mcp <repo-root>`,
+one stable `repolens_<project>_<hash>` entry per repository in Codex, and the
+initialized repository for Claude Desktop and Cursor. Example with two pinned
+repositories:
 
 ```toml
 [mcp_servers.repolens_github_project_a_718d9cf2]
@@ -778,7 +864,7 @@ repolens disable --target all
 
 `disable` removes only RepoLens:
 
-- Codex: removes RepoLens MCP project entries, including legacy `[mcp_servers.repolens]`
+- Codex: removes the global entry and every pinned RepoLens project entry
 - Claude Desktop/Cursor: removes `mcpServers.repolens`
 
 Existing unrelated MCP servers are kept.
@@ -815,9 +901,9 @@ Implemented tools:
 - `repolens_changes`
 - `repolens_bundle`
 
-All MCP tools accept an optional `workspaceRoot` argument (or `root` alias). When provided, RepoLens loads that repository index on demand, caches it in the running MCP process, and makes it the active root for subsequent calls. This lets a long-lived agent session hot-switch between repositories without restarting the AI client.
+All MCP tools accept an optional `workspaceRoot` argument (or `root` alias). When provided, RepoLens loads that repository index on demand (building it if needed), caches it in the running MCP process (up to 16 projects), and makes it the active root for subsequent calls. This lets a long-lived agent session hot-switch between repositories without restarting the AI client. `repolens_status` reports `mode`: `global` or `pinned`.
 
-For safety, hot-switch roots must be explicitly allowed. RepoLens allows the initial MCP root, RepoLens roots registered in Codex config via `repolens init . --target codex`, and extra roots listed in `REPOLENS_MCP_ROOTS` separated by semicolons. Running MCP servers reload the Codex registrations before switching workspaces and when reporting status, so a newly registered project becomes available without restarting the AI client.
+In global mode (`repolens mcp` without a folder) any project folder can be opened this way, except a drive root or the home folder; a sub-folder resolves to its repository. Sensitive files stay blocked. When the server is pinned (`repolens mcp <root>`), or with `REPOLENS_MCP_STRICT=1`, hot-switch roots must be explicitly allowed: the initial MCP root, RepoLens roots registered in Codex config via `repolens init . --target codex --pin`, and extra roots listed in `REPOLENS_MCP_ROOTS` separated by semicolons. Running MCP servers reload the Codex registrations before switching workspaces and when reporting status, so a newly registered project becomes available without restarting the AI client.
 
 Example JSON-RPC call:
 

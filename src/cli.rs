@@ -104,11 +104,29 @@ pub enum Command {
         #[arg(default_value = ".")]
         root: PathBuf,
     },
-    /// Report tokens/bytes saved by RepoLens usage
+    /// Report estimated tokens/bytes saved by RepoLens, per tool (estimates: bytes / 4)
     Gain {
         /// Repository root
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = GainFormat::Text)]
+        format: GainFormat,
+        /// Every known project (registry and agent configs): total, per tool and per project
+        #[arg(long)]
+        all: bool,
+        /// Only events newer than this duration, e.g. 7d, 24h, 30m, 2w
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// List indexes and agent config entries whose folder is gone or unused; remove them with --fix
+    Doctor {
+        /// Remove the listed entries (each changed config is backed up first, with a timestamp)
+        #[arg(long)]
+        fix: bool,
+        /// A project unused for more than this many days is reported
+        #[arg(long, default_value_t = crate::doctor::DEFAULT_UNUSED_DAYS)]
+        days: u64,
         /// Output format
         #[arg(long, value_enum, default_value_t = GainFormat::Text)]
         format: GainFormat,
@@ -125,8 +143,13 @@ pub enum Command {
     },
     /// Run the MCP server on stdio
     Mcp {
-        /// Repository root (defaults to the client's workspace)
+        /// Pin the server to one repository. Without it, one global server
+        /// serves every project: detected from the working folder or the
+        /// `root` argument of each tool call, indexed on first use.
         root: Option<PathBuf>,
+        /// Run `doctor` (report only) at startup and write it to ~/.repolens/logs/mcp.log
+        #[arg(long)]
+        doctor_on_start: bool,
     },
     /// Run the local HTTP API and web UI
     Serve {
@@ -224,18 +247,24 @@ pub enum Command {
         /// Which agent to configure
         #[arg(long, value_enum, default_value_t = InitTargetArg::All)]
         target: InitTargetArg,
-        /// Repository root
+        /// Repository root (only used with --pin)
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// Register one entry pinned to this repository instead of the single global entry
+        #[arg(long)]
+        pin: bool,
     },
     /// Same as init: register the RepoLens MCP server in agent configs
     Enable {
         /// Which agent to configure
         #[arg(long, value_enum, default_value_t = InitTargetArg::All)]
         target: InitTargetArg,
-        /// Repository root
+        /// Repository root (only used with --pin)
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// Register one entry pinned to this repository instead of the single global entry
+        #[arg(long)]
+        pin: bool,
     },
     /// Remove the RepoLens MCP server from agent configs
     Disable {
