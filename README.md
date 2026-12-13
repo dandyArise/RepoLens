@@ -290,7 +290,7 @@ repolens disable --target codex
 repolens disable --target all
 ```
 
-`disable` only removes RepoLens from the client MCP config. It keeps the rest of the config file and writes a `.bak` backup first.
+`disable` only removes RepoLens from the client MCP config. It keeps the rest of the config file and first copies it to `<file>.bak-YYYYMMDDTHHMMSSZ`.
 
 On the first registration, restart your AI client so it receives a `repolens` MCP server that runs:
 
@@ -833,7 +833,7 @@ For Claude Desktop and Cursor the entry is `mcpServers.repolens` with
 `"args": ["mcp"]`. Running the global `init --target codex` replaces the
 per-project Codex entries written by older versions (their settings are carried
 over to the global entry). Unrelated MCP servers, comments, and formatting in
-`config.toml` are preserved, and a `.bak` copy is written first.
+`config.toml` are preserved. Before any change, `init`, `enable` and `disable` copy the file to `<file>.bak-YYYYMMDDTHHMMSSZ` next to it, so earlier backups are never overwritten; a run that changes nothing writes no backup.
 
 With `--pin`, `init` keeps the previous behavior: `repolens mcp <repo-root>`,
 one stable `repolens_<project>_<hash>` entry per repository in Codex, and the

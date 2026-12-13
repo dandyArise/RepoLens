@@ -269,7 +269,7 @@ fn apply_fixes(report: &mut DoctorReport, registry: &mut Registry, paths: &Docto
 }
 
 /// Copies `file` to `<name>.bak-YYYYMMDDTHHMMSSZ` next to it.
-fn timestamped_backup(file: &Path, now: u64) -> Result<PathBuf> {
+pub(crate) fn timestamped_backup(file: &Path, now: u64) -> Result<PathBuf> {
     let stamp = format_unix_utc(now as i64).replace(['-', ':'], "");
     let name = file
         .file_name()

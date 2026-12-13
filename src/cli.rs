@@ -242,7 +242,7 @@ pub enum Command {
         #[arg(long)]
         hash: String,
     },
-    /// Register the RepoLens MCP server in agent configs (keeps others, writes a .bak)
+    /// Register the RepoLens MCP server in agent configs (keeps others, writes a timestamped .bak-* copy first)
     Init {
         /// Which agent to configure
         #[arg(long, value_enum, default_value_t = InitTargetArg::All)]

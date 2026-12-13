@@ -526,13 +526,16 @@ fn write_json_mcp_global_config(path: &Path, exe: &Path) -> Result<()> {
 }
 
 fn write_json_mcp_entry(path: &Path, exe: &Path, root: Option<&Path>) -> Result<()> {
-    let mut config = if path.exists() {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_str::<Value>(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?
+    let existing = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
+        String::new()
+    };
+    let mut config = if existing.is_empty() {
         json!({})
+    } else {
+        serde_json::from_str::<Value>(&existing)
+            .with_context(|| format!("failed to parse {}", path.display()))?
     };
 
     if !config.is_object() {
@@ -559,14 +562,7 @@ fn write_json_mcp_entry(path: &Path, exe: &Path, root: Option<&Path>) -> Result<
         "args": args
     });
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    backup_file(path)?;
-    fs::write(path, serde_json::to_string_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_config_if_changed(path, &existing, serde_json::to_string_pretty(&config)?)
 }
 
 fn remove_json_mcp_config(path: &Path) -> Result<()> {
@@ -580,28 +576,15 @@ fn remove_json_mcp_config(path: &Path) -> Result<()> {
     if let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
         servers.remove("repolens");
     }
-    backup_file(path)?;
-    fs::write(path, serde_json::to_string_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_config_if_changed(path, &raw, serde_json::to_string_pretty(&config)?)
 }
 
+/// Copies an existing config to `<name>.bak-YYYYMMDDTHHMMSSZ` before it is
+/// changed. Earlier backups are never overwritten.
 fn backup_file(path: &Path) -> Result<()> {
     if path.exists() {
-        let backup = path.with_extension(format!(
-            "{}bak",
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| format!("{ext}."))
-                .unwrap_or_default()
-        ));
-        fs::copy(path, &backup).with_context(|| {
-            format!(
-                "failed to write backup {} from {}",
-                backup.display(),
-                path.display()
-            )
-        })?;
+        let backup = crate::doctor::timestamped_backup(path, crate::registry::unix_now())?;
+        println!("backup: {}", backup.display());
     }
     Ok(())
 }
@@ -948,6 +931,74 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
         assert_eq!(config["mcpServers"]["repolens"]["args"], json!(["mcp"]));
+    }
+
+    fn backups(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.bak"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_change_keeps_its_own_timestamped_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("C:/bin/repolens.exe");
+        let toml_path = dir.path().join("config.toml");
+        let json_path = dir.path().join("claude_desktop_config.json");
+        let original_toml = "# original\n[mcp_servers.other]\ncommand = \"other\"\n";
+        let original_json = r#"{"mcpServers":{"other":{"command":"x"}}}"#;
+        std::fs::write(&toml_path, original_toml).unwrap();
+        std::fs::write(&json_path, original_json).unwrap();
+        let first = dir.path().join("a");
+        let second = dir.path().join("b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        // Several changes in the same second must not overwrite each other.
+        write_codex_config(&toml_path, exe, &first).unwrap();
+        write_codex_config(&toml_path, exe, &second).unwrap();
+        super::write_codex_global_config(&toml_path, exe).unwrap();
+        super::write_json_mcp_config(&json_path, exe, &first).unwrap();
+        super::write_json_mcp_global_config(&json_path, exe).unwrap();
+        remove_json_mcp_config(&json_path).unwrap();
+
+        let toml_backups = backups(dir.path(), "config.toml");
+        let json_backups = backups(dir.path(), "claude_desktop_config.json");
+        assert_eq!(toml_backups.len(), 3, "{toml_backups:?}");
+        assert_eq!(json_backups.len(), 3, "{json_backups:?}");
+        for backup in toml_backups.iter().chain(&json_backups) {
+            let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.contains(".bak-") && name.contains('T') && !name.ends_with(".bak"),
+                "{name}"
+            );
+        }
+        // The very first backup is still the original file.
+        let contents: Vec<_> = toml_backups
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(contents.contains(&original_toml.to_owned()));
+        let contents: Vec<_> = json_backups
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(contents.contains(&original_json.to_owned()));
+
+        // A run that changes nothing writes no backup.
+        super::write_codex_global_config(&toml_path, exe).unwrap();
+        remove_json_mcp_config(&json_path).unwrap();
+        assert_eq!(backups(dir.path(), "config.toml").len(), 3);
+        assert_eq!(backups(dir.path(), "claude_desktop_config.json").len(), 3);
     }
 
     fn parse_document(path: &Path) -> DocumentMut {
