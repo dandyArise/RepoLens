@@ -52,6 +52,8 @@ pub fn print(root: &Path, path: &Utf8Path) -> Result<()> {
         &root,
         UsageInput {
             cmd: "smart",
+            mode: "cli",
+            baseline: Some("full_file"),
             file: Some(&rel_path),
             level: None,
             parser: report.parser.as_deref(),

@@ -2,13 +2,16 @@ mod bench;
 mod cli;
 mod config;
 mod deps;
+mod doctor;
 mod edit;
 mod http;
 mod index;
 mod init;
 mod mcp;
+mod metrics;
 mod pathing;
 mod read;
+mod registry;
 mod scanner;
 mod search;
 mod security;
@@ -23,6 +26,19 @@ mod watcher;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Command};
+use metrics::{Baseline, CallDetails};
+
+/// Prints a CLI result and records it in the project's usage log.
+fn emit(
+    index: &index::ProjectIndex,
+    tool: &str,
+    baseline: Baseline<'_>,
+    details: CallDetails<'_>,
+    output: String,
+) {
+    print!("{output}");
+    metrics::record(index, "cli", tool, baseline, output.len(), details);
+}
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -35,9 +51,23 @@ fn main() -> Result<()> {
         }
         Command::Tree { root } => {
             let index = snapshot::load_or_build(&root)?;
-            for file in index.files {
-                println!("{}\t{} lines\t{} bytes", file.path, file.lines, file.bytes);
-            }
+            let output = index
+                .files
+                .iter()
+                .map(|file| {
+                    format!(
+                        "{}\t{} lines\t{} bytes\n",
+                        file.path, file.lines, file.bytes
+                    )
+                })
+                .collect();
+            emit(
+                &index,
+                "tree",
+                Baseline::FileList,
+                CallDetails::default(),
+                output,
+            );
         }
         Command::Status { root } => {
             let index = snapshot::load_or_build(&root)?;
@@ -61,11 +91,27 @@ fn main() -> Result<()> {
             raw,
         } => {
             let index = snapshot::load_or_build(&root)?;
-            search::search(&index, &query, limit, &search::SearchOptions { glob, raw })?;
+            let options = search::SearchOptions {
+                glob: glob.clone(),
+                raw,
+            };
+            let output = search::render_search(&index, &query, limit, &options)?;
+            let baseline = Baseline::Grep {
+                query: &query,
+                glob: glob.as_deref(),
+                whole_word: false,
+            };
+            emit(&index, "search", baseline, CallDetails::default(), output);
         }
         Command::Word { word, root, limit } => {
             let index = snapshot::load_or_build(&root)?;
-            search::word(&index, &word, limit);
+            let output = search::render_word(&index, &word, limit);
+            let baseline = Baseline::Grep {
+                query: &word,
+                glob: None,
+                whole_word: true,
+            };
+            emit(&index, "word", baseline, CallDetails::default(), output);
         }
         Command::Read {
             path,
@@ -90,8 +136,27 @@ fn main() -> Result<()> {
         Command::TestsAware { root } => {
             tests_aware::print(&root)?;
         }
-        Command::Gain { root, format } => {
-            usage::print_gain(&root, format)?;
+        Command::Gain {
+            root,
+            format,
+            all,
+            since,
+        } => {
+            usage::print_gain(&usage::GainOptions {
+                root: &root,
+                all,
+                since: since.as_deref(),
+                format,
+            })?;
+        }
+        Command::Doctor { fix, days, format } => {
+            let report = doctor::run(
+                &doctor::DoctorPaths::default(),
+                days,
+                fix,
+                registry::unix_now(),
+            )?;
+            doctor::print(&report, format)?;
         }
         Command::SelfUpdate {
             version,
@@ -99,27 +164,62 @@ fn main() -> Result<()> {
         } => {
             self_update::run(&version, install_dir)?;
         }
-        Command::Mcp { root } => {
-            mcp::serve(root.as_deref())?;
+        Command::Mcp {
+            root,
+            doctor_on_start,
+        } => {
+            mcp::serve(root.as_deref(), mcp::ServeOptions { doctor_on_start })?;
         }
         Command::Serve { root, host, port } => {
             http::serve(&root, &host, port)?;
         }
         Command::Outline { path, root, all } => {
             let index = snapshot::load_or_build(&root)?;
-            symbols::print_outline(&index, &path, all);
+            let output = symbols::render_outline(&index, &path, all);
+            let details = CallDetails {
+                file: Some(&path),
+                ..CallDetails::default()
+            };
+            emit(
+                &index,
+                "outline",
+                Baseline::FullFile(&path),
+                details,
+                output,
+            );
         }
         Command::Symbol { name, root, limit } => {
             let index = snapshot::load_or_build(&root)?;
-            symbols::print_symbols(&index, &name, limit);
+            let output = symbols::render_symbols(&index, &name, limit);
+            let baseline = Baseline::Grep {
+                query: &name,
+                glob: None,
+                whole_word: true,
+            };
+            emit(&index, "symbol", baseline, CallDetails::default(), output);
         }
         Command::Deps { path, root } => {
             let index = snapshot::load_or_build(&root)?;
-            deps::print_deps(&index, &path);
+            let output = deps::render_deps(&index, &path);
+            let details = CallDetails {
+                file: Some(&path),
+                ..CallDetails::default()
+            };
+            emit(&index, "deps", Baseline::FullFile(&path), details, output);
         }
         Command::Rdeps { path, root } => {
             let index = snapshot::load_or_build(&root)?;
-            deps::print_reverse_deps(&index, &path);
+            let output = deps::render_reverse_deps(&index, &path);
+            let details = CallDetails {
+                file: Some(&path),
+                ..CallDetails::default()
+            };
+            let baseline = Baseline::Grep {
+                query: metrics::module_name(&path),
+                glob: None,
+                whole_word: true,
+            };
+            emit(&index, "rdeps", baseline, details, output);
         }
         Command::Bench {
             root,
@@ -144,11 +244,11 @@ fn main() -> Result<()> {
             println!("hash: {}", result.hash);
             println!("lines: {}", result.lines);
         }
-        Command::Init { target, root } => {
-            init::enable(target, &root)?;
+        Command::Init { target, root, pin } => {
+            init::enable(target, &root, pin)?;
         }
-        Command::Enable { target, root } => {
-            init::enable(target, &root)?;
+        Command::Enable { target, root, pin } => {
+            init::enable(target, &root, pin)?;
         }
         Command::Disable { target } => {
             init::disable(target)?;

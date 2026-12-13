@@ -27,16 +27,18 @@ pub struct SearchOptions {
     pub raw: bool,
 }
 
-pub fn search(
+/// The text printed by `repolens search`.
+pub fn render_search(
     index: &ProjectIndex,
     query: &str,
     limit: usize,
     options: &SearchOptions,
-) -> Result<()> {
+) -> Result<String> {
+    let mut output = String::new();
     for hit in search_hits_impl(index, query, limit, false, options)? {
-        println!("{}:{}: {}", hit.path, hit.line, hit.text);
+        output.push_str(&format!("{}:{}: {}\n", hit.path, hit.line, hit.text));
     }
-    Ok(())
+    Ok(output)
 }
 
 pub fn search_hits(index: &ProjectIndex, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
@@ -226,10 +228,49 @@ fn search_file(
     Ok(hits)
 }
 
-pub fn word(index: &ProjectIndex, word: &str, limit: usize) {
-    for path in word_paths(index, word, limit) {
-        println!("{path}");
+/// Most matching lines counted when modeling a plain grep baseline.
+const GREP_BASELINE_MAX_LINES: usize = 100_000;
+
+/// Size of what `rg -n <query>` (or `rg -nw` when `whole_word`) would print
+/// over the indexed files: every matching line, unranked and unclipped, as
+/// `path:line:text`. Lines are trimmed, so the estimate is conservative.
+pub fn grep_equivalent_bytes(
+    index: &ProjectIndex,
+    query: &str,
+    glob: Option<&str>,
+    whole_word: bool,
+) -> usize {
+    if query.is_empty() {
+        return 0;
     }
+    let options = SearchOptions {
+        glob: glob.map(str::to_owned),
+        raw: true,
+    };
+    let needle = query.to_lowercase();
+    search_hits_impl(index, query, GREP_BASELINE_MAX_LINES, false, &options)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|hit| !whole_word || contains_whole_word(&hit.text.to_lowercase(), &needle))
+        .map(|hit| hit.path.len() + hit.line.to_string().len() + hit.text.len() + 3)
+        .sum()
+}
+
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    let is_word = |ch: char| ch == '_' || ch.is_alphanumeric();
+    haystack.match_indices(needle).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + needle.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// The text printed by `repolens word`.
+pub fn render_word(index: &ProjectIndex, word: &str, limit: usize) -> String {
+    word_paths(index, word, limit)
+        .into_iter()
+        .map(|path| format!("{path}\n"))
+        .collect()
 }
 
 pub fn word_paths(index: &ProjectIndex, word: &str, limit: usize) -> Vec<String> {

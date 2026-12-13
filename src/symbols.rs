@@ -284,25 +284,25 @@ pub fn is_local_variable(symbol: &Symbol) -> bool {
     symbol.kind == SymbolKind::Variable && symbol.column > 1
 }
 
-pub fn print_outline(index: &ProjectIndex, path: &Utf8PathBuf, all: bool) {
-    for symbol in outline(index, path)
-        .iter()
-        .filter(|symbol| all || !is_local_variable(symbol))
-    {
-        println!(
-            "{}:{}:{} {:?} {}",
-            symbol.path, symbol.line, symbol.column, symbol.kind, symbol.name
-        );
-    }
+fn symbol_line(symbol: &Symbol) -> String {
+    format!(
+        "{}:{}:{} {:?} {}\n",
+        symbol.path, symbol.line, symbol.column, symbol.kind, symbol.name
+    )
 }
 
-pub fn print_symbols(index: &ProjectIndex, name: &str, limit: usize) {
-    for symbol in find(index, name, limit) {
-        println!(
-            "{}:{}:{} {:?} {}",
-            symbol.path, symbol.line, symbol.column, symbol.kind, symbol.name
-        );
-    }
+/// The text printed by `repolens outline`.
+pub fn render_outline(index: &ProjectIndex, path: &Utf8PathBuf, all: bool) -> String {
+    outline(index, path)
+        .iter()
+        .filter(|symbol| all || !is_local_variable(symbol))
+        .map(symbol_line)
+        .collect()
+}
+
+/// The text printed by `repolens symbol`.
+pub fn render_symbols(index: &ProjectIndex, name: &str, limit: usize) -> String {
+    find(index, name, limit).iter().map(symbol_line).collect()
 }
 
 pub fn outline(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<Symbol> {

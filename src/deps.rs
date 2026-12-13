@@ -43,22 +43,25 @@ pub enum ImportKind {
     RubyRequire,
 }
 
-pub fn print_deps(index: &ProjectIndex, path: &Utf8PathBuf) {
+/// The text printed by `repolens deps`.
+pub fn render_deps(index: &ProjectIndex, path: &Utf8PathBuf) -> String {
+    let mut output = String::new();
     for deps in deps_for_file(index, path) {
         for import in deps.imports {
             if let Some(resolved) = import.resolved_path {
-                println!(
-                    "{}:{} {:?} {} -> {}",
+                output.push_str(&format!(
+                    "{}:{} {:?} {} -> {}\n",
                     deps.path, import.line, import.kind, import.module, resolved
-                );
+                ));
             } else {
-                println!(
-                    "{}:{} {:?} {}",
+                output.push_str(&format!(
+                    "{}:{} {:?} {}\n",
                     deps.path, import.line, import.kind, import.module
-                );
+                ));
             }
         }
     }
+    output
 }
 
 pub fn deps_for_file(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<FileDeps> {
@@ -70,10 +73,12 @@ pub fn deps_for_file(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<FileDeps> 
         .collect()
 }
 
-pub fn print_reverse_deps(index: &ProjectIndex, path: &Utf8PathBuf) {
-    for path in reverse_deps_for_file(index, path) {
-        println!("{path}");
-    }
+/// The text printed by `repolens rdeps`.
+pub fn render_reverse_deps(index: &ProjectIndex, path: &Utf8PathBuf) -> String {
+    reverse_deps_for_file(index, path)
+        .into_iter()
+        .map(|path| format!("{path}\n"))
+        .collect()
 }
 
 pub fn reverse_deps_for_file(index: &ProjectIndex, path: &Utf8PathBuf) -> Vec<Utf8PathBuf> {

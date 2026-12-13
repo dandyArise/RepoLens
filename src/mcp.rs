@@ -12,11 +12,24 @@ use toml_edit::{DocumentMut, Item};
 use crate::cli::EditOpArg;
 use crate::index::ProjectIndex;
 use crate::init::codex_config_path;
-use crate::pathing::canonical_utf8;
-use crate::{deps, edit, read, search, snapshot, symbols, watcher};
+use crate::metrics::{self, Baseline, CallDetails};
+use crate::pathing::{canonical_utf8, detect_project_root, is_too_broad_root};
+use crate::{deps, doctor, edit, read, registry, search, snapshot, symbols, usage, watcher};
 
 const MAX_CACHED_ROOTS: usize = 16;
 const ROOTS_ENV: &str = "REPOLENS_MCP_ROOTS";
+/// `1` keeps the pre-global behavior for `repolens mcp` without a root:
+/// only registered roots (Codex config, `REPOLENS_MCP_ROOTS`) can be opened.
+const STRICT_ENV: &str = "REPOLENS_MCP_STRICT";
+/// `1` runs `doctor` (report only) when the server starts.
+pub const DOCTOR_ON_START_ENV: &str = "REPOLENS_DOCTOR_ON_START";
+/// Minimum delay between two registry updates for the same project.
+const REGISTRY_TOUCH_INTERVAL_SECS: u64 = 600;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ServeOptions {
+    pub doctor_on_start: bool,
+}
 
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -43,11 +56,17 @@ struct RpcError {
     message: String,
 }
 
-pub fn serve(root: Option<&Path>) -> Result<()> {
+pub fn serve(root: Option<&Path>, options: ServeOptions) -> Result<()> {
     let mut state = match root {
         Some(root) => ServerState::new(root)?,
-        None => ServerState::without_root()?,
+        None if env_flag(STRICT_ENV) => ServerState::without_root()?,
+        None => ServerState::global(std::env::current_dir().ok().as_deref())?,
     };
+    state.usage_enabled = usage::usage_enabled();
+    state.registry_path = Some(registry::default_registry_path());
+    if options.doctor_on_start || env_flag(DOCTOR_ON_START_ENV) {
+        std::thread::spawn(doctor::log_startup_report);
+    }
     let stdin = io::stdin();
     // JSON serialization emits many small writes, especially when escaping
     // large text blocks. Batch them, but flush every complete RPC response.
@@ -70,7 +89,26 @@ pub fn serve(root: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 struct ServerState {
+    /// Global mode: any project directory can be opened on demand (from the
+    /// client's cwd or a `root`/`workspaceRoot` argument), not only registered ones.
+    global: bool,
+    /// Append one usage event per tool call to the project's usage log.
+    usage_enabled: bool,
+    /// Where project use is recorded (`None` in tests).
+    registry_path: Option<PathBuf>,
+    registry_touched: HashMap<String, u64>,
     active_root: Option<Utf8PathBuf>,
     fixed_allowed_roots: HashMap<String, Utf8PathBuf>,
     allowed_roots: HashMap<String, Utf8PathBuf>,
@@ -94,6 +132,10 @@ impl ServerState {
     fn without_root() -> Result<Self> {
         let fixed_allowed_roots = fixed_workspace_roots(None)?;
         let mut state = Self {
+            global: false,
+            usage_enabled: false,
+            registry_path: None,
+            registry_touched: HashMap::new(),
             active_root: None,
             allowed_roots: fixed_allowed_roots.clone(),
             fixed_allowed_roots,
@@ -105,6 +147,39 @@ impl ServerState {
         };
         state.refresh_allowed_roots();
         Ok(state)
+    }
+
+    /// One server for every project: the active project comes from `cwd`
+    /// (when it sits inside a project) or from each call's `root` argument,
+    /// and is indexed on first use.
+    fn global(cwd: Option<&Path>) -> Result<Self> {
+        let mut state = Self::without_root()?;
+        state.global = true;
+        state.active_root = cwd
+            .and_then(detect_project_root)
+            .and_then(|root| canonical_utf8(&root).ok());
+        Ok(state)
+    }
+
+    fn root_is_usable(&self, root: &Utf8Path) -> bool {
+        self.global || self.allowed_roots.contains_key(&root_key(root))
+    }
+
+    fn touch_registry(&mut self, root: &Utf8Path) {
+        let Some(path) = &self.registry_path else {
+            return;
+        };
+        let now = registry::unix_now();
+        let key = root_key(root);
+        if self
+            .registry_touched
+            .get(&key)
+            .is_some_and(|last| now.saturating_sub(*last) < REGISTRY_TOUCH_INTERVAL_SECS)
+        {
+            return;
+        }
+        let _ = registry::touch(path, root.as_str(), now);
+        self.registry_touched.insert(key, now);
     }
 
     #[cfg(test)]
@@ -138,6 +213,10 @@ impl ServerState {
         let watchers = HashMap::from([(key, live_watcher)]);
 
         let mut state = Self {
+            global: false,
+            usage_enabled: false,
+            registry_path: None,
+            registry_touched: HashMap::new(),
             active_root: Some(active_root),
             fixed_allowed_roots: allowed.clone(),
             allowed_roots: allowed,
@@ -196,6 +275,9 @@ impl ServerState {
             }
         }
         self.allowed_roots = allowed_roots;
+        if self.global {
+            return;
+        }
         self.indexes
             .retain(|key, _| self.allowed_roots.contains_key(key));
         self.snapshot_stamps
@@ -223,6 +305,9 @@ impl ServerState {
                 "workspace root is required; pass workspaceRoot or call repolens_switch_workspace"
             )
         })?;
+        let active_root = active_root.clone();
+        self.touch_registry(&active_root);
+        let active_root = &active_root;
         let key = root_key(active_root);
         let stamp = snapshot::stamp(active_root);
         if self.snapshot_stamps.get(&key) != Some(&stamp) {
@@ -247,6 +332,12 @@ impl ServerState {
         reject_unsafe_workspace_root(root)?;
         let root = canonical_utf8(root)?;
         let key = root_key(&root);
+        if self.global {
+            if let Some(registered) = self.allowed_roots.get(&key) {
+                return Ok(registered.clone());
+            }
+            return global_project_root(&root);
+        }
         self.allowed_roots.get(&key).cloned().ok_or_else(|| {
             anyhow!(
                 "workspace root is not allowed: {}. Run `repolens init . --target codex` from that project or set {ROOTS_ENV}.",
@@ -281,16 +372,25 @@ impl ServerState {
 }
 
 fn root_key(root: &Utf8Path) -> String {
-    let key = root
-        .as_str()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_owned();
-    if cfg!(windows) {
-        key.to_ascii_lowercase()
-    } else {
-        key
+    crate::pathing::root_key(root.as_str())
+}
+
+/// Project opened for `root` in global mode: the enclosing repository when
+/// `root` is a sub-folder, else `root` itself. Never a filesystem root or the
+/// home directory.
+fn global_project_root(root: &Utf8Path) -> Result<Utf8PathBuf> {
+    if !root.is_dir() {
+        bail!("workspace root is not a directory: {root}");
     }
+    let project = detect_project_root(root.as_std_path())
+        .and_then(|project| canonical_utf8(&project).ok())
+        .unwrap_or_else(|| root.to_owned());
+    if is_too_broad_root(project.as_std_path()) {
+        bail!(
+            "refusing to index {project}: pass a project folder, not a drive root or the home directory"
+        );
+    }
+    Ok(project)
 }
 
 fn fixed_workspace_roots(initial_root: Option<&Path>) -> Result<HashMap<String, Utf8PathBuf>> {
@@ -586,9 +686,12 @@ fn call_tool(state: &mut ServerState, params: Value) -> Result<Value> {
             Ok(serde_json::to_string(&search_tool(state, &args)?)?)
         })
     } else {
-        call_tool_raw(state, name, args)
+        call_tool_raw(state, name, args.clone())
             .and_then(|content| Ok(serde_json::to_string_pretty(&content)?))
     };
+    if let Ok(text) = &content {
+        record_call(state, name, &args, text.len());
+    }
     match content {
         Ok(text) => Ok(json!({
             "content": [{
@@ -604,6 +707,67 @@ fn call_tool(state: &mut ServerState, params: Value) -> Result<Value> {
             "isError": true
         })),
     }
+}
+
+/// Logs one tool call with its "without RepoLens" baseline (see `metrics`).
+/// Bundles are logged per operation, never as a whole.
+fn record_call(state: &ServerState, name: &str, args: &Value, bytes_out: usize) {
+    if !state.usage_enabled || name == "repolens_bundle" {
+        return;
+    }
+    let Some(root) = &state.active_root else {
+        return;
+    };
+    let Some(index) = state.indexes.get(&root_key(root)) else {
+        return;
+    };
+    let str_arg = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let path = str_arg("path").map(Utf8PathBuf::from);
+    let mut details = CallDetails {
+        file: path.as_deref(),
+        ..CallDetails::default()
+    };
+    fn grep(query: Option<&str>, whole_word: bool) -> Baseline<'_> {
+        match query {
+            Some(query) => Baseline::Grep {
+                query,
+                glob: None,
+                whole_word,
+            },
+            None => Baseline::None,
+        }
+    }
+    let full_file = path.as_deref().map_or(Baseline::None, Baseline::FullFile);
+    let baseline = match name {
+        "repolens_read" => {
+            details.level = Some("normal");
+            details.savings_source = Some(read::savings_source(
+                read::ReadLevel::Normal,
+                str_arg("lines"),
+                get_usize(args, "max_bytes").ok().flatten(),
+            ));
+            full_file
+        }
+        "repolens_outline" | "repolens_deps" => full_file,
+        "repolens_search" => match str_arg("query") {
+            Some(query) => Baseline::Grep {
+                query,
+                glob: str_arg("glob"),
+                whole_word: false,
+            },
+            None => Baseline::None,
+        },
+        "repolens_symbol" => grep(str_arg("name"), true),
+        "repolens_word" => grep(str_arg("word"), true),
+        "repolens_rdeps" => grep(path.as_deref().map(metrics::module_name), true),
+        "repolens_tree" => Baseline::FileList,
+        _ => Baseline::None,
+    };
+    metrics::record(index, "mcp", name, baseline, bytes_out, details);
 }
 
 fn is_notification(line: &str) -> bool {
@@ -623,8 +787,7 @@ fn with_root_rollback<T>(
     let previous_active = state.active_root.clone();
     let result = call(state);
     if result.is_err() {
-        state.active_root =
-            previous_active.filter(|root| state.allowed_roots.contains_key(&root_key(root)));
+        state.active_root = previous_active.filter(|root| state.root_is_usable(root));
     }
     result
 }
@@ -685,6 +848,7 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             };
             json!({
                 "root": root,
+                "mode": if state.global { "global" } else { "pinned" },
                 "active_root": state.active_root,
                 "cached_roots": state.cached_roots(),
                 "allowed_roots": state.allowed_roots(),
@@ -818,9 +982,16 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                     ensure_object(&mut arguments)?;
                     arguments["workspaceRoot"] = json!(root);
                 }
+                let result = call_tool_raw(state, tool, arguments.clone())?;
+                if state.usage_enabled {
+                    let bytes_out = serde_json::to_string_pretty(&result)
+                        .map(|text| text.len())
+                        .unwrap_or_default();
+                    record_call(state, tool, &arguments, bytes_out);
+                }
                 results.push(json!({
                     "tool": tool,
-                    "result": call_tool_raw(state, tool, arguments)?
+                    "result": result
                 }));
             }
             json!(results)
@@ -1591,5 +1762,220 @@ mod tests {
             .unwrap();
 
         assert!(switch_tool["inputSchema"]["anyOf"].is_array());
+    }
+
+    fn project(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let root = dir.join(name);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src").join("lib.rs"),
+            format!(
+                "pub fn {name}_marker() {{}}\n{}",
+                "// filler line\n".repeat(50)
+            ),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn global_mode_detects_the_project_from_cwd_and_indexes_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = project(dir.path(), "alpha");
+        let mut state = ServerState::global(Some(&alpha.join("src"))).unwrap();
+        assert!(state.global);
+        assert_eq!(state.active_root, Some(canonical(&alpha)));
+        assert!(
+            state.indexes.is_empty(),
+            "nothing is indexed before the first call"
+        );
+
+        let status = super::call_tool_raw(&mut state, "repolens_status", json!({})).unwrap();
+        assert_eq!(status["mode"], "global");
+        assert_eq!(status["files"], 1);
+        let hits = super::call_tool_raw(
+            &mut state,
+            "repolens_search",
+            json!({"query": "alpha_marker"}),
+        )
+        .unwrap();
+        assert_eq!(
+            hits[0]["path"].as_str().unwrap().replace('\\', "/"),
+            "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn global_mode_opens_any_project_from_the_root_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = project(dir.path(), "alpha");
+        let beta = project(dir.path(), "beta");
+        let mut state = ServerState::global(None).unwrap();
+        assert!(state.active_root.is_none());
+
+        // No registration needed; a sub-folder resolves to its repository.
+        let hits = super::call_tool_raw(
+            &mut state,
+            "repolens_search",
+            json!({"query": "beta_marker", "root": beta.join("src")}),
+        )
+        .unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(state.active_root, Some(canonical(&beta)));
+
+        let hits = super::call_tool_raw(
+            &mut state,
+            "repolens_search",
+            json!({"query": "alpha_marker", "workspaceRoot": alpha}),
+        )
+        .unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(state.cached_roots().len(), 2);
+
+        // Codex config changes must not evict projects opened in global mode.
+        state.refresh_allowed_roots();
+        assert_eq!(state.cached_roots().len(), 2);
+        assert_eq!(state.active_root, Some(canonical(&alpha)));
+    }
+
+    #[test]
+    fn global_mode_refuses_drive_roots_missing_folders_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = project(dir.path(), "alpha");
+        let mut state = ServerState::global(Some(&alpha)).unwrap();
+        let drive_root = canonical(&alpha).ancestors().last().unwrap().to_path_buf();
+        for root in [
+            json!(drive_root),
+            json!(dir.path().join("does-not-exist")),
+            json!(format!("{}/../alpha", alpha.display())),
+        ] {
+            let error = super::call_tool_raw(&mut state, "repolens_status", json!({"root": root}))
+                .unwrap_err();
+            assert!(!error.to_string().is_empty());
+            assert_eq!(state.active_root, Some(canonical(&alpha)), "{root}");
+        }
+    }
+
+    #[test]
+    fn records_every_tool_call_with_a_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = project(dir.path(), "alpha");
+        fs::write(
+            alpha.join("src").join("main.rs"),
+            "mod lib;\nfn main() { alpha_marker(); }\n",
+        )
+        .unwrap();
+        let mut state = ServerState::new(&alpha).unwrap();
+        state.usage_enabled = true;
+        let call = |state: &mut ServerState, name: &str, arguments: serde_json::Value| {
+            let response =
+                super::call_tool(state, json!({"name": name, "arguments": arguments})).unwrap();
+            assert_ne!(response["isError"], true, "{name}: {response}");
+        };
+        call(
+            &mut state,
+            "repolens_read",
+            json!({"path": "src/lib.rs", "lines": "1-2"}),
+        );
+        call(
+            &mut state,
+            "repolens_search",
+            json!({"query": "filler", "limit": 2}),
+        );
+        call(
+            &mut state,
+            "repolens_outline",
+            json!({"path": "src/lib.rs"}),
+        );
+        call(
+            &mut state,
+            "repolens_symbol",
+            json!({"name": "alpha_marker"}),
+        );
+        call(&mut state, "repolens_tree", json!({}));
+        call(&mut state, "repolens_status", json!({}));
+        call(
+            &mut state,
+            "repolens_bundle",
+            json!({"ops": [
+                {"tool": "repolens_word", "arguments": {"word": "alpha_marker"}},
+                {"tool": "repolens_deps", "arguments": {"path": "src/main.rs"}},
+                {"tool": "repolens_rdeps", "arguments": {"path": "src/lib.rs"}}
+            ]}),
+        );
+        // Failed calls are not counted.
+        let failed = super::call_tool(
+            &mut state,
+            json!({"name": "repolens_read", "arguments": {"path": "missing.rs"}}),
+        )
+        .unwrap();
+        assert_eq!(failed["isError"], true);
+
+        let log = fs::read_to_string(alpha.join(".repolens").join("usage.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let by_tool = |tool: &str| {
+            events
+                .iter()
+                .find(|event| event["cmd"] == tool)
+                .unwrap_or_else(|| panic!("{tool} missing: {log}"))
+        };
+        let tools: Vec<_> = events
+            .iter()
+            .map(|event| event["cmd"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "read", "search", "outline", "symbol", "tree", "status", "word", "deps", "rdeps"
+            ]
+        );
+        for event in &events {
+            assert_eq!(event["mode"], "mcp");
+            assert_eq!(event["v"], 2);
+        }
+        let lib_bytes = fs::metadata(alpha.join("src").join("lib.rs"))
+            .unwrap()
+            .len();
+        for (tool, baseline) in [
+            ("read", "full_file"),
+            ("outline", "full_file"),
+            ("deps", "full_file"),
+            ("search", "grep_equivalent"),
+            ("symbol", "grep_equivalent"),
+            ("word", "grep_equivalent"),
+            ("rdeps", "grep_equivalent"),
+            ("tree", "file_list"),
+            ("status", "none"),
+        ] {
+            assert_eq!(by_tool(tool)["baseline"], baseline, "{tool}");
+        }
+        assert_eq!(by_tool("read")["bytes_raw"], lib_bytes);
+        assert_eq!(by_tool("read")["savings_source"], "line_range");
+        assert_eq!(by_tool("outline")["bytes_raw"], lib_bytes);
+        // 50 filler lines would come back from grep; RepoLens returned 2.
+        assert!(
+            by_tool("search")["bytes_raw"].as_u64().unwrap()
+                > 10 * by_tool("search")["bytes_out"].as_u64().unwrap()
+        );
+        let status = by_tool("status");
+        assert_eq!(status["bytes_raw"], status["bytes_out"]);
+        assert_eq!(status["tokens_saved_est"], 0);
+    }
+
+    #[test]
+    fn usage_is_not_recorded_unless_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = project(dir.path(), "alpha");
+        let mut state = ServerState::new(&alpha).unwrap();
+        super::call_tool(
+            &mut state,
+            json!({"name": "repolens_status", "arguments": {}}),
+        )
+        .unwrap();
+        assert!(!alpha.join(".repolens").join("usage.jsonl").exists());
     }
 }

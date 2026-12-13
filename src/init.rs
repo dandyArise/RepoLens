@@ -8,7 +8,12 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use crate::cli::InitTargetArg;
 use crate::pathing::canonical_utf8;
 
-pub fn enable(target: InitTargetArg, root: &Path) -> Result<()> {
+/// Registers RepoLens. By default one global entry (`repolens mcp`, no
+/// root) serves every project; `pin` keeps the older one-entry-per-project form.
+pub fn enable(target: InitTargetArg, root: &Path, pin: bool) -> Result<()> {
+    if !pin {
+        return enable_global(target);
+    }
     let root = canonical_utf8(root)?;
     let exe = std::env::current_exe().context("failed to locate current executable")?;
 
@@ -30,6 +35,39 @@ pub fn enable(target: InitTargetArg, root: &Path) -> Result<()> {
         println!("configured Cursor: {}", path.display());
     }
 
+    Ok(())
+}
+
+fn enable_global(target: InitTargetArg) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to locate current executable")?;
+
+    if matches!(target, InitTargetArg::All | InitTargetArg::Codex) {
+        let path = codex_config_path();
+        let replaced = write_codex_global_config(&path, &exe)?;
+        println!("configured Codex (global entry): {}", path.display());
+        if replaced > 0 {
+            println!(
+                "  replaced {replaced} per-project RepoLens entr{}",
+                if replaced == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+
+    if matches!(target, InitTargetArg::All | InitTargetArg::Claude) {
+        let path = claude_config_path();
+        write_json_mcp_global_config(&path, &exe)?;
+        println!("configured Claude (global entry): {}", path.display());
+    }
+
+    if matches!(target, InitTargetArg::All | InitTargetArg::Cursor) {
+        let path = cursor_config_path();
+        write_json_mcp_global_config(&path, &exe)?;
+        println!("configured Cursor (global entry): {}", path.display());
+    }
+
+    println!(
+        "RepoLens now finds the project from the client's working folder or the `root` argument of each tool call."
+    );
     Ok(())
 }
 
@@ -59,9 +97,10 @@ pub fn status(target: InitTargetArg) -> Result<()> {
     if matches!(target, InitTargetArg::All | InitTargetArg::Codex) {
         let path = codex_config_path();
         let project_count = codex_project_count(&path)?;
+        let global = codex_global_enabled(&path)?;
         println!(
             "Codex: {} ({})",
-            codex_status_label(project_count),
+            codex_global_status_label(global, project_count),
             path.display()
         );
     }
@@ -99,7 +138,7 @@ fn codex_config_path_from(codex_home: Option<&std::ffi::OsStr>, home: &Path) -> 
         .join("config.toml")
 }
 
-fn claude_config_path() -> PathBuf {
+pub(crate) fn claude_config_path() -> PathBuf {
     if cfg!(windows) {
         data_dir().join("Claude").join("claude_desktop_config.json")
     } else {
@@ -150,6 +189,130 @@ fn write_codex_config(path: &Path, exe: &Path, root: &Path) -> Result<()> {
     write_config_if_changed(path, &existing, document.to_string())
 }
 
+/// Name of the single global Codex entry.
+const GLOBAL_SERVER_NAME: &str = "repolens";
+
+/// Writes `[mcp_servers.repolens]` = `repolens mcp` (no root) and removes the
+/// per-project RepoLens entries it replaces. Settings of the existing global
+/// entry, or else of the first per-project entry (timeouts, tool approvals),
+/// are kept. Returns how many per-project entries were removed.
+fn write_codex_global_config(path: &Path, exe: &Path) -> Result<usize> {
+    let existing = match fs::read_to_string(path) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let mut document = if existing.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        existing
+            .parse::<DocumentMut>()
+            .with_context(|| format!("failed to parse {}", path.display()))?
+    };
+    if !document.contains_key("mcp_servers") {
+        document["mcp_servers"] = Item::Table(Table::new());
+    }
+    let servers = document["mcp_servers"].as_table_mut().with_context(|| {
+        format!(
+            "failed to update {}: mcp_servers is not a table",
+            path.display()
+        )
+    })?;
+
+    let pinned = repolens_codex_entries(servers)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    let mut template = None;
+    for name in &pinned {
+        let removed = servers.remove(name);
+        if template.is_none() {
+            template = removed;
+        }
+    }
+    let keep_existing = servers
+        .get(GLOBAL_SERVER_NAME)
+        .is_some_and(is_repolens_codex_server);
+    if !keep_existing {
+        servers.remove(GLOBAL_SERVER_NAME);
+        servers.insert(
+            GLOBAL_SERVER_NAME,
+            template.unwrap_or_else(|| Item::Table(Table::new())),
+        );
+    }
+    let server = servers
+        .get_mut(GLOBAL_SERVER_NAME)
+        .and_then(Item::as_table_mut)
+        .with_context(|| format!("failed to update {}", path.display()))?;
+    server["command"] = value(exe.to_string_lossy().as_ref());
+    let mut args = Array::new();
+    args.push("mcp");
+    server["args"] = value(args);
+    server["enabled"] = value(true);
+
+    write_config_if_changed(path, &existing, document.to_string())?;
+    Ok(pinned.len())
+}
+
+/// Any RepoLens MCP entry: pinned (`repolens mcp <root>`) or global (`repolens mcp`).
+fn is_repolens_codex_server(item: &Item) -> bool {
+    let Some(table) = item.as_table() else {
+        return false;
+    };
+    let is_repolens = table
+        .get("command")
+        .and_then(Item::as_str)
+        .map(|command| {
+            let executable = command
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            executable == "repolens" || executable == "repolens.exe"
+        })
+        .unwrap_or(false);
+    is_repolens
+        && table
+            .get("args")
+            .and_then(Item::as_array)
+            .and_then(|args| args.get(0))
+            .and_then(|arg| arg.as_str())
+            == Some("mcp")
+}
+
+fn is_global_codex_server(item: &Item) -> bool {
+    is_repolens_codex_server(item) && codex_entry_root(item).is_none()
+}
+
+fn codex_global_enabled(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let document = raw
+        .parse::<DocumentMut>()
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let Some(servers) = document.get("mcp_servers").and_then(Item::as_table) else {
+        return Ok(false);
+    };
+    Ok(servers.iter().any(|(_, item)| {
+        is_global_codex_server(item) && item.get("enabled").and_then(Item::as_bool) != Some(false)
+    }))
+}
+
+fn codex_global_status_label(global: bool, project_count: usize) -> String {
+    match (global, project_count) {
+        (false, count) => codex_status_label(count),
+        (true, 0) => "enabled (global)".to_owned(),
+        (true, 1) => "enabled (global + 1 pinned project)".to_owned(),
+        (true, count) => format!("enabled (global + {count} pinned projects)"),
+    }
+}
+
 fn remove_codex_config(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -164,9 +327,10 @@ fn remove_codex_config(path: &Path) -> Result<()> {
         return Ok(());
     };
 
-    let names = repolens_codex_entries(servers)
-        .into_iter()
-        .map(|(name, _)| name)
+    let names = servers
+        .iter()
+        .filter(|(_, item)| is_repolens_codex_server(item))
+        .map(|(name, _)| name.to_owned())
         .collect::<Vec<_>>();
     for name in names {
         servers.remove(&name);
@@ -353,13 +517,25 @@ fn write_config_if_changed(path: &Path, existing: &str, next: String) -> Result<
 }
 
 fn write_json_mcp_config(path: &Path, exe: &Path, root: &Path) -> Result<()> {
-    let mut config = if path.exists() {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_str::<Value>(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?
+    write_json_mcp_entry(path, exe, Some(root))
+}
+
+/// Single `repolens` entry without a root: the project is detected per call.
+fn write_json_mcp_global_config(path: &Path, exe: &Path) -> Result<()> {
+    write_json_mcp_entry(path, exe, None)
+}
+
+fn write_json_mcp_entry(path: &Path, exe: &Path, root: Option<&Path>) -> Result<()> {
+    let existing = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
     } else {
+        String::new()
+    };
+    let mut config = if existing.is_empty() {
         json!({})
+    } else {
+        serde_json::from_str::<Value>(&existing)
+            .with_context(|| format!("failed to parse {}", path.display()))?
     };
 
     if !config.is_object() {
@@ -377,19 +553,16 @@ fn write_json_mcp_config(path: &Path, exe: &Path, root: &Path) -> Result<()> {
             path.display()
         );
     }
+    let args = match root {
+        Some(root) => json!(["mcp", root.to_string_lossy()]),
+        None => json!(["mcp"]),
+    };
     config["mcpServers"]["repolens"] = json!({
         "command": exe.to_string_lossy(),
-        "args": ["mcp", root.to_string_lossy()]
+        "args": args
     });
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    backup_file(path)?;
-    fs::write(path, serde_json::to_string_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_config_if_changed(path, &existing, serde_json::to_string_pretty(&config)?)
 }
 
 fn remove_json_mcp_config(path: &Path) -> Result<()> {
@@ -403,28 +576,15 @@ fn remove_json_mcp_config(path: &Path) -> Result<()> {
     if let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
         servers.remove("repolens");
     }
-    backup_file(path)?;
-    fs::write(path, serde_json::to_string_pretty(&config)?)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_config_if_changed(path, &raw, serde_json::to_string_pretty(&config)?)
 }
 
+/// Copies an existing config to `<name>.bak-YYYYMMDDTHHMMSSZ` before it is
+/// changed. Earlier backups are never overwritten.
 fn backup_file(path: &Path) -> Result<()> {
     if path.exists() {
-        let backup = path.with_extension(format!(
-            "{}bak",
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| format!("{ext}."))
-                .unwrap_or_default()
-        ));
-        fs::copy(path, &backup).with_context(|| {
-            format!(
-                "failed to write backup {} from {}",
-                backup.display(),
-                path.display()
-            )
-        })?;
+        let backup = crate::doctor::timestamped_backup(path, crate::registry::unix_now())?;
+        println!("backup: {}", backup.display());
     }
     Ok(())
 }
@@ -477,7 +637,7 @@ fn codex_status_label(project_count: usize) -> String {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -713,6 +873,132 @@ mod tests {
         std::fs::write(&path, "{ invalid").unwrap();
         assert!(remove_json_mcp_config(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ invalid");
+    }
+
+    #[test]
+    fn global_codex_entry_replaces_per_project_entries_and_keeps_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let first = dir.path().join("project-a");
+        let second = dir.path().join("project-b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let exe = Path::new("C:/bin/repolens.exe");
+        write_codex_config(&path, exe, &first).unwrap();
+        write_codex_config(&path, exe, &second).unwrap();
+        let mut document = parse_document(&path);
+        let name = codex_server_name(&first);
+        document["mcp_servers"][&name]["startup_timeout_sec"] = toml_edit::value(42);
+        document["mcp_servers"]["other"] = Item::Table(toml_edit::Table::new());
+        document["mcp_servers"]["other"]["command"] = toml_edit::value("other");
+        std::fs::write(&path, format!("# keep this comment\n{document}")).unwrap();
+
+        assert_eq!(super::write_codex_global_config(&path, exe).unwrap(), 2);
+        // Idempotent: a second run changes nothing.
+        let once = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(super::write_codex_global_config(&path, exe).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), once);
+
+        assert!(once.contains("# keep this comment"));
+        let document = parse_document(&path);
+        let servers = document["mcp_servers"].as_table().unwrap();
+        assert!(servers.contains_key("other"));
+        assert!(repolens_codex_entries(servers).is_empty());
+        let global = &servers["repolens"];
+        let args = global["args"].as_array().unwrap();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args.get(0).unwrap().as_str(), Some("mcp"));
+        assert_eq!(global["startup_timeout_sec"].as_integer(), Some(42));
+        assert!(super::codex_global_enabled(&path).unwrap());
+        assert_eq!(codex_project_count(&path).unwrap(), 0);
+        assert_eq!(
+            super::codex_global_status_label(true, 0),
+            "enabled (global)"
+        );
+
+        remove_codex_config(&path).unwrap();
+        assert!(!super::codex_global_enabled(&path).unwrap());
+        assert!(parse_document(&path)["mcp_servers"]["other"].is_table());
+    }
+
+    #[test]
+    fn global_json_registration_has_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude_desktop_config.json");
+        super::write_json_mcp_config(&path, Path::new("repolens.exe"), dir.path()).unwrap();
+        super::write_json_mcp_global_config(&path, Path::new("repolens.exe")).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
+        assert_eq!(config["mcpServers"]["repolens"]["args"], json!(["mcp"]));
+    }
+
+    fn backups(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.bak"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_change_keeps_its_own_timestamped_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("C:/bin/repolens.exe");
+        let toml_path = dir.path().join("config.toml");
+        let json_path = dir.path().join("claude_desktop_config.json");
+        let original_toml = "# original\n[mcp_servers.other]\ncommand = \"other\"\n";
+        let original_json = r#"{"mcpServers":{"other":{"command":"x"}}}"#;
+        std::fs::write(&toml_path, original_toml).unwrap();
+        std::fs::write(&json_path, original_json).unwrap();
+        let first = dir.path().join("a");
+        let second = dir.path().join("b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        // Several changes in the same second must not overwrite each other.
+        write_codex_config(&toml_path, exe, &first).unwrap();
+        write_codex_config(&toml_path, exe, &second).unwrap();
+        super::write_codex_global_config(&toml_path, exe).unwrap();
+        super::write_json_mcp_config(&json_path, exe, &first).unwrap();
+        super::write_json_mcp_global_config(&json_path, exe).unwrap();
+        remove_json_mcp_config(&json_path).unwrap();
+
+        let toml_backups = backups(dir.path(), "config.toml");
+        let json_backups = backups(dir.path(), "claude_desktop_config.json");
+        assert_eq!(toml_backups.len(), 3, "{toml_backups:?}");
+        assert_eq!(json_backups.len(), 3, "{json_backups:?}");
+        for backup in toml_backups.iter().chain(&json_backups) {
+            let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.contains(".bak-") && name.contains('T') && !name.ends_with(".bak"),
+                "{name}"
+            );
+        }
+        // The very first backup is still the original file.
+        let contents: Vec<_> = toml_backups
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(contents.contains(&original_toml.to_owned()));
+        let contents: Vec<_> = json_backups
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(contents.contains(&original_json.to_owned()));
+
+        // A run that changes nothing writes no backup.
+        super::write_codex_global_config(&toml_path, exe).unwrap();
+        remove_json_mcp_config(&json_path).unwrap();
+        assert_eq!(backups(dir.path(), "config.toml").len(), 3);
+        assert_eq!(backups(dir.path(), "claude_desktop_config.json").len(), 3);
     }
 
     fn parse_document(path: &Path) -> DocumentMut {

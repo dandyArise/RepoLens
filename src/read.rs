@@ -39,6 +39,8 @@ pub fn read(
         &output.root,
         UsageInput {
             cmd: "read",
+            mode: "cli",
+            baseline: Some("full_file"),
             file: Some(&output.rel_path),
             level: Some(level.as_str()),
             parser: output.parser.as_deref(),
@@ -154,7 +156,11 @@ pub fn read_text_with_level(
     })
 }
 
-fn savings_source(level: ReadLevel, lines: Option<&str>, max_bytes: Option<usize>) -> &'static str {
+pub(crate) fn savings_source(
+    level: ReadLevel,
+    lines: Option<&str>,
+    max_bytes: Option<usize>,
+) -> &'static str {
     match level {
         ReadLevel::Compact => "compact",
         ReadLevel::Aggressive => "aggressive",
