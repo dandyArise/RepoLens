@@ -126,7 +126,7 @@ Not implemented yet:
 
 ## Global Install 📦
 
-Install RepoLens once, then enable it only in the projects where you want to use it.
+Install RepoLens once, then register one global MCP entry (`repolens init --target all`): it serves every project.
 
 Windows PowerShell:
 
@@ -250,6 +250,7 @@ iwr https://raw.githubusercontent.com/dandyArise/RepoLens/main/install/install.p
 ```powershell
 .\install\install.ps1 -Version v0.1.11
 .\install\install.ps1 -Action update
+.\install\install.ps1 -Init -InitTarget all    # install, then write the global MCP entry
 .\install\install.ps1 -Action status -InitTarget all
 .\install\install.ps1 -Action disable -InitTarget codex
 .\install\install.ps1 -Action uninstall

@@ -711,7 +711,7 @@
         <div><span class="t-prompt">$ </span><span class="t-cmd">repolens symbol ProjectIndex .</span></div>
         <div><span class="t-val">src/indexer.rs</span>:<span class="t-num">42</span> &nbsp; struct <span class="t-val">ProjectIndex</span></div>
         <br>
-        <div><span class="t-prompt">$ </span><span class="t-cmd">repolens mcp .</span></div>
+        <div><span class="t-prompt">$ </span><span class="t-cmd">repolens mcp</span></div>
         <div><span class="t-comment"># MCP server listening on stdio…</span></div>
       </div>
     </div>
@@ -870,8 +870,13 @@
     </div>
     <div class="cmd-row">
       <span class="cmd-name">gain</span>
-      <span class="cmd-desc" data-fr="Stats locales de tokens économisés" data-en="Local saved-token stats">Stats locales de tokens économisés</span>
-      <span class="cmd-example">repolens gain . --format json</span>
+      <span class="cmd-desc" data-fr="Estimation des tokens économisés, par outil et par projet" data-en="Estimated saved tokens, per tool and per project">Estimation des tokens économisés, par outil et par projet</span>
+      <span class="cmd-example">repolens gain --all --since 7d</span>
+    </div>
+    <div class="cmd-row">
+      <span class="cmd-name">doctor</span>
+      <span class="cmd-desc" data-fr="Liste puis nettoie (--fix) index et entrées MCP obsolètes" data-en="Lists, then cleans (--fix) stale indexes and MCP entries">Liste puis nettoie (--fix) index et entrées MCP obsolètes</span>
+      <span class="cmd-example">repolens doctor --fix</span>
     </div>
     <div class="cmd-row">
       <span class="cmd-name">self-update</span>
@@ -885,8 +890,8 @@
     </div>
     <div class="cmd-row">
       <span class="cmd-name">mcp</span>
-      <span class="cmd-desc" data-fr="Démarre le serveur MCP stdio" data-en="Start MCP stdio server">Démarre le serveur MCP stdio</span>
-      <span class="cmd-example">repolens mcp .</span>
+      <span class="cmd-desc" data-fr="Démarre le serveur MCP stdio global (tous les projets)" data-en="Start the global MCP stdio server (every project)">Démarre le serveur MCP stdio global (tous les projets)</span>
+      <span class="cmd-example">repolens mcp</span>
     </div>
   </div>
 </section>
@@ -915,7 +920,7 @@
         <span class="mcp-tool">repolens_bundle</span>
       </div>
       <p style="color:var(--text-dim);font-size:.85rem;margin-top:1.25rem" data-fr="Workflow agent: commence par repolens_status, confirme que root pointe vers le repo courant, puis utilise search, word, symbol, outline, deps, rdeps et read avant les recherches shell larges." data-en="Agent workflow: start with repolens_status, confirm root points to the current repo, then use search, word, symbol, outline, deps, rdeps and read before broad shell searches.">Workflow agent: commence par repolens_status, confirme que root pointe vers le repo courant, puis utilise search, word, symbol, outline, deps, rdeps et read avant les recherches shell larges.</p>
-      <p style="color:var(--text-dim);font-size:.85rem;margin-top:.75rem" data-fr="Pour chaque nouveau projet: repolens index . construit l'index local; repolens init . --target codex enregistre ce root dans Codex. Un transport RepoLens actif recharge cette liste sans redemarrage; redemarre Codex seulement si les outils repolens_* ne sont pas encore charges." data-en="For each new project: repolens index . builds the local index; repolens init . --target codex registers that root with Codex. An active RepoLens transport reloads this list without a restart; restart Codex only if the repolens_* tools are not loaded yet.">Pour chaque nouveau projet: repolens index . construit l'index local; repolens init . --target codex enregistre ce root dans Codex. Un transport RepoLens actif recharge cette liste sans redemarrage; redemarre Codex seulement si les outils repolens_* ne sont pas encore charges.</p>
+      <p style="color:var(--text-dim);font-size:.85rem;margin-top:.75rem" data-fr="Un seul serveur pour tous les projets: repolens init --target all écrit une entrée globale par client. Le projet vient du dossier de lancement ou du paramètre root de chaque appel, et il est indexé au premier usage. Rien à faire par projet." data-en="One server for every project: repolens init --target all writes one global entry per client. The project comes from the launch folder or each call's root argument, and is indexed on first use. Nothing to do per project.">Un seul serveur pour tous les projets: repolens init --target all écrit une entrée globale par client. Le projet vient du dossier de lancement ou du paramètre root de chaque appel, et il est indexé au premier usage. Rien à faire par projet.</p>
     </div>
     <div class="terminal" style="margin-top:0">
       <div class="terminal-bar">
@@ -953,13 +958,12 @@
   </div>
 
   <div class="tab-content active" id="tab-src">
-    <p style="color:var(--text-dim);font-size:.85rem;margin-bottom:1rem" data-fr="Installe RepoLens une fois, puis active-le dans les projets où tu veux l'utiliser." data-en="Install RepoLens once, then enable it in the projects where you want to use it.">Installe RepoLens une fois, puis active-le dans les projets où tu veux l'utiliser.</p>
+    <p style="color:var(--text-dim);font-size:.85rem;margin-bottom:1rem" data-fr="Installe RepoLens une fois et enregistre une seule entrée MCP globale: elle sert tous tes projets." data-en="Install RepoLens once and register a single global MCP entry: it serves all your projects.">Installe RepoLens une fois et enregistre une seule entrée MCP globale: elle sert tous tes projets.</p>
     <div class="code-block"><code>iwr https://raw.githubusercontent.com/dandyArise/RepoLens/main/install/install.ps1 -UseBasicParsing | iex</code><button class="copy-btn" onclick="copyCode(this, 'iwr https://raw.githubusercontent.com/dandyArise/RepoLens/main/install/install.ps1 -UseBasicParsing | iex')">COPY</button></div>
-    <div class="code-block"><code>cd my-project</code><button class="copy-btn" onclick="copyCode(this, 'cd my-project')">COPY</button></div>
-    <div class="code-block"><code>repolens index .</code><button class="copy-btn" onclick="copyCode(this, 'repolens index .')">COPY</button></div>
-    <div class="code-block"><code>repolens init . --target codex</code><button class="copy-btn" onclick="copyCode(this, 'repolens init . --target codex')">COPY</button></div>
-    <div class="code-block"><code>repolens mcp-status --target codex</code><button class="copy-btn" onclick="copyCode(this, 'repolens mcp-status --target codex')">COPY</button></div>
-    <p style="color:var(--text-dim);font-size:.8rem;margin-top:1rem" data-fr="Apres init, commence par repolens_status pour confirmer le root. Si RepoLens est deja charge, la nouvelle racine est disponible sans redemarrage; sinon redemarre le client une fois puis verifie /mcp." data-en="After init, start with repolens_status to confirm the root. If RepoLens is already loaded, the new root is available without a restart; otherwise restart the client once and then check /mcp.">Apres init, commence par repolens_status pour confirmer le root. Si RepoLens est deja charge, la nouvelle racine est disponible sans redemarrage; sinon redemarre le client une fois puis verifie /mcp.</p>
+    <div class="code-block"><code>repolens init --target all</code><button class="copy-btn" onclick="copyCode(this, 'repolens init --target all')">COPY</button></div>
+    <div class="code-block"><code>claude mcp add --scope user repolens -- repolens mcp</code><button class="copy-btn" onclick="copyCode(this, 'claude mcp add --scope user repolens -- repolens mcp')">COPY</button></div>
+    <div class="code-block"><code>repolens mcp-status --target all</code><button class="copy-btn" onclick="copyCode(this, 'repolens mcp-status --target all')">COPY</button></div>
+    <p style="color:var(--text-dim);font-size:.8rem;margin-top:1rem" data-fr="Apres init, redemarre le client une fois. Commence ensuite par repolens_status (avec root si besoin) pour confirmer le projet. Les configs modifiees sont sauvegardees en .bak-AAAAMMJJTHHMMSSZ." data-en="After init, restart the client once. Then start with repolens_status (with root if needed) to confirm the project. Changed configs are backed up as .bak-YYYYMMDDTHHMMSSZ.">Apres init, redemarre le client une fois. Commence ensuite par repolens_status (avec root si besoin) pour confirmer le projet. Les configs modifiees sont sauvegardees en .bak-AAAAMMJJTHHMMSSZ.</p>
   </div>
 
   <div class="tab-content" id="tab-release">

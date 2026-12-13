@@ -127,15 +127,14 @@ echo "Add this directory to PATH if needed:"
 echo "  $INSTALL_DIR"
 echo
 echo "RepoLens is installed globally."
-echo "To activate it for a project, open that project folder and run:"
-echo "  repolens init . --target codex"
+echo "To activate it for your AI clients (once, from any folder), run:"
+echo "  repolens init --target all   (one global MCP entry for every project)"
 
 if [ "$INIT" = "1" ] || [ "$INIT" = "true" ]; then
   case "$INIT_TARGET" in
     all|codex|claude|cursor) ;;
     *) echo "invalid REPOLENS_INIT_TARGET: $INIT_TARGET" >&2; exit 1 ;;
   esac
-  echo "Configuring MCP target '$INIT_TARGET' for repo root:"
-  echo "  $INIT_ROOT"
+  echo "Configuring the global MCP entry for target '$INIT_TARGET'"
   "$INSTALL_DIR/repolens" init --target "$INIT_TARGET" "$INIT_ROOT"
 fi

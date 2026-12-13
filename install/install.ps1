@@ -189,12 +189,11 @@ try {
     }
     Write-Host ""
     Write-Host "RepoLens is installed globally."
-    Write-Host "To activate it for a project, open that project folder and run:"
-    Write-Host "  repolens init . --target codex"
+    Write-Host "To activate it for your AI clients (once, from any folder), run:"
+    Write-Host "  repolens init --target all   (one global MCP entry for every project)"
 
     if ($Init) {
-        Write-Host "Configuring MCP target '$InitTarget' for repo root:"
-        Write-Host "  $InitRoot"
+        Write-Host "Configuring the global MCP entry for target '$InitTarget'"
         & $installedExe init --target $InitTarget $InitRoot
     }
 }

@@ -1,3 +1,29 @@
+# RepoLens v0.1.25
+
+## One global MCP server for every project
+
+- `repolens mcp` without a folder serves every project. The project comes from the `root` (or `workspaceRoot`) argument of each tool call, else the previous call, else the folder the client starts the server in (nearest `.git`, `.repolens`, ... then `Cargo.toml`, `package.json`, ...). A sub-folder resolves to its repository, a project is indexed on first use, and a drive root or the home folder is never indexed.
+- `repolens init --target all` now writes a single `repolens` entry per client (`args = ["mcp"]`). For Codex it replaces the per-project `repolens_<project>_<hash>` entries and keeps their settings (timeouts, tool approvals). `--pin` keeps the previous one-entry-per-project form; `REPOLENS_MCP_STRICT=1` restores the allowlist-only server. For Claude Code: `claude mcp add --scope user repolens -- repolens mcp`.
+- `repolens_status` reports `mode`: `global` or `pinned`.
+
+## Usage metrics for every tool
+
+- Every MCP and CLI call is logged (read, search, outline, symbol, word, deps, rdeps, tree, smart, status, ...), with the bytes returned and a modeled "without RepoLens" baseline: whole file for read/outline/deps, equivalent `rg -n`/`rg -nw` output for search/symbol/word/rdeps, file list for tree, none for status-like tools. Bundles are logged per operation.
+- `repolens gain` reports per tool and per baseline; `--all` covers every known project (total, per tool, per project) and `--since 7d` filters by date. Output states that numbers are estimates (tokens = bytes / 4). Older logs are still read; `REPOLENS_USAGE=off` disables logging.
+
+## `repolens doctor`
+
+- `repolens doctor [--days 90] [--format json]` lists indexes and Codex, Claude Desktop and Claude Code (`~/.claude.json`) RepoLens entries whose folder is gone or unused for N days. `--fix` removes them after a timestamped backup of each changed config; usage history is kept and the global entry is never removed.
+- `repolens mcp --doctor-on-start` (or `REPOLENS_DOCTOR_ON_START=1`) writes a report-only run to `~/.repolens/logs/mcp.log`.
+
+## Safer config writes
+
+- `init`, `enable` and `disable` back up a config to `<file>.bak-YYYYMMDDTHHMMSSZ` before changing it, instead of overwriting a single `.bak`. A run that changes nothing writes no backup. JSON configs keep their key order.
+
+## Compatibility
+
+- The per-project index format is unchanged; no migration. A new `~/.repolens/registry.json` (override with `REPOLENS_HOME`) records when each project was used.
+
 # RepoLens v0.1.24
 
 This release includes all improvements since v0.1.22. The v0.1.23 tag did not produce a release because GitHub retired the macOS 14 runner; macOS ARM64 builds now use macOS 15.
