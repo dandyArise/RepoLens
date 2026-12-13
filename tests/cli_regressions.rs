@@ -199,7 +199,12 @@ fn global_init_writes_one_entry_and_one_server_serves_every_project() {
         toml::Value::Array(vec!["mcp".into()])
     );
     let claude: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(home.join("AppData/Claude/claude_desktop_config.json")).unwrap(),
+        &fs::read_to_string(if cfg!(windows) {
+            home.join("AppData/Claude/claude_desktop_config.json")
+        } else {
+            home.join("Library/Application Support/Claude/claude_desktop_config.json")
+        })
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
