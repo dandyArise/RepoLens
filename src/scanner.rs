@@ -92,6 +92,8 @@ fn source_files_targeted(
             files.push(entry.into_path());
         }
     }
+    // Folder order depends on the file system; file ids and search order must not.
+    files.sort();
 
     Ok(files)
 }

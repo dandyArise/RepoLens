@@ -711,6 +711,10 @@ mod tests {
         );
         let folder = crate::scanner::test_support::deny(&temp.path().join("locked"));
         let file = crate::scanner::test_support::deny(&temp.path().join("secret.rs"));
+        if fs::read_dir(temp.path().join("locked")).is_ok() {
+            // Root, or a Windows shell holding the backup privilege, reads everything.
+            return;
+        }
         let built = ProjectIndex::build(temp.path());
         let refreshed = built.as_ref().ok().map(|index| {
             let mut copy = ProjectIndex::build(index.root.as_std_path()).unwrap();

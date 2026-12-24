@@ -6,6 +6,7 @@ Four fixes found by reviewing real usage history.
 - **`read` with both `lines` and `max_bytes` returns the requested lines.** The cap now counts from the first requested line instead of the start of the file.
 - **`repolens_bundle` survives a failed operation.** Each entry holds a `result` or an `error`. Bundles containing an edit are still refused before anything runs. When a file is missing, `repolens_read` suggests indexed files with the same name.
 - **An unreadable folder or file no longer blocks a project.** It is skipped with a warning on stderr.
+- Search results come in the same order on every file system.
 
 Indexes are rebuilt automatically on first use.
 

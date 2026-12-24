@@ -23,11 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test 2>&1 | tee test.log || { grep -A6 -E "panicked|^error" test.log | head -40 | sed "s/^/::error::/"; exit 1; }
+      - run: cargo test
       - run: cargo build --release --locked
       - name: Smoke release binary
         shell: bash
