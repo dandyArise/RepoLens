@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 
 use crate::config::Config;
@@ -38,6 +40,7 @@ fn source_files_targeted(
     config: &Config,
     target: Option<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
+    std::fs::read_dir(root).with_context(|| format!("failed to read {}", root.display()))?;
     let mut files = Vec::new();
     let allow_sensitive = config.allow_sensitive;
     let filter_hidden = !config.include_hidden;
@@ -62,7 +65,14 @@ fn source_files_targeted(
         .build();
 
     for item in walker {
-        let entry = item?;
+        let entry = match item {
+            Ok(entry) => entry,
+            // One unreadable folder must not hide the rest of the project.
+            Err(error) => {
+                warn_skipped(&error);
+                continue;
+            }
+        };
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -86,6 +96,20 @@ fn source_files_targeted(
     Ok(files)
 }
 
+/// Denied for good, unlike a file briefly locked by another program.
+pub fn is_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Warns once per message and process: a watched project is scanned repeatedly.
+pub fn warn_skipped(error: &dyn std::fmt::Display) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(error.to_string()) {
+        eprintln!("repolens: skipped, not readable: {error}");
+    }
+}
+
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|byte| *byte == 0)
 }
@@ -107,6 +131,48 @@ fn is_generated_name(name: &str) -> bool {
     GENERATED_SUFFIXES
         .iter()
         .any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(test)]
+pub mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// Makes a path unreadable until the returned guard is dropped.
+    pub struct Denied(PathBuf);
+
+    pub fn deny(path: &Path) -> Denied {
+        set_readable(path, false);
+        Denied(path.to_path_buf())
+    }
+
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            set_readable(&self.0, true);
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_readable(path: &Path, readable: bool) {
+        // S-1-1-0 is "Everyone" whatever the system language.
+        let args: &[&str] = if readable {
+            &["/remove:d", "*S-1-1-0"]
+        } else {
+            &["/deny", "*S-1-1-0:(RD)"]
+        };
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[cfg(unix)]
+    fn set_readable(path: &Path, readable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if readable { 0o755 } else { 0o000 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
 }
 
 #[cfg(test)]

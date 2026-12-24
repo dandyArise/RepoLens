@@ -12,6 +12,7 @@ mod metrics;
 mod pathing;
 mod read;
 mod registry;
+mod resolve;
 mod scanner;
 mod search;
 mod security;

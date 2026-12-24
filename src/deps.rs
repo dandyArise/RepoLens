@@ -293,7 +293,12 @@ pub fn extract_rust_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Res
         .parse(text, None)
         .ok_or_else(|| anyhow::anyhow!("failed to parse Rust file"))?;
     let mut imports = Vec::new();
-    walk_rust_deps(tree.root_node(), text.as_bytes(), &mut imports);
+    walk_rust_deps(
+        tree.root_node(),
+        text.as_bytes(),
+        &mut Vec::new(),
+        &mut imports,
+    );
     Ok(FileDeps {
         file_id,
         path: path.clone(),
@@ -302,9 +307,14 @@ pub fn extract_rust_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Res
 }
 
 pub fn extract_ts_like_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Result<FileDeps> {
+    // JSX needs its own grammar; `<T>value` casts are only valid without it.
+    let grammar = match path.extension() {
+        Some("ts" | "mts" | "cts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        _ => tree_sitter_typescript::LANGUAGE_TSX,
+    };
     let mut parser = Parser::new();
     parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .set_language(&grammar.into())
         .context("failed to load TypeScript tree-sitter grammar")?;
     let tree = parser
         .parse(text, None)
@@ -440,19 +450,57 @@ pub fn extract_ruby_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Res
     ))
 }
 
-fn walk_rust_deps(node: Node, source: &[u8], imports: &mut Vec<ImportRef>) {
+/// `inline` holds the names of the enclosing `mod x { ... }` blocks: paths are
+/// recorded relative to the file, whatever the block they appear in.
+fn walk_rust_deps(
+    node: Node,
+    source: &[u8],
+    inline: &mut Vec<String>,
+    imports: &mut Vec<ImportRef>,
+) {
+    let mut inline_module = false;
     match node.kind() {
         "use_declaration" => {
-            if let Ok(text) = node.utf8_text(source) {
-                imports.push(import(node, clean_rust_use(text), ImportKind::RustUse));
+            let mut paths = Vec::new();
+            if let Some(argument) = node.child_by_field_name("argument") {
+                expand_rust_use(argument, source, "", &mut paths);
             }
+            for path in paths {
+                imports.push(import(
+                    node,
+                    file_relative_rust_path(&path, inline),
+                    ImportKind::RustUse,
+                ));
+            }
+            return;
         }
         "mod_item" => {
             if let Some(name) = node
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(source).ok())
             {
-                imports.push(import(node, name.to_string(), ImportKind::RustMod));
+                if node.child_by_field_name("body").is_some() {
+                    inline.push(name.to_string());
+                    inline_module = true;
+                } else {
+                    let mut path = inline.clone();
+                    path.push(name.to_string());
+                    imports.push(import(node, path.join("::"), ImportKind::RustMod));
+                }
+            }
+        }
+        // `crate::usage::log()` depends on `usage` without any `use`.
+        "scoped_identifier" | "scoped_type_identifier" => {
+            let path = rust_path_text(node, source);
+            if ["crate::", "super::", "self::"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+            {
+                let path = file_relative_rust_path(&path, inline);
+                if !imports.iter().any(|import| import.module == path) {
+                    imports.push(import(node, path, ImportKind::RustUse));
+                }
+                return;
             }
         }
         _ => {}
@@ -460,8 +508,71 @@ fn walk_rust_deps(node: Node, source: &[u8], imports: &mut Vec<ImportRef>) {
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_rust_deps(child, source, imports);
+        walk_rust_deps(child, source, inline, imports);
     }
+    if inline_module {
+        inline.pop();
+    }
+}
+
+fn rust_path_text(node: Node, source: &[u8]) -> String {
+    node.utf8_text(source)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect()
+}
+
+/// Lists every path of a `use` tree: `a::{self, b as c}` gives `a` and `a::b`.
+fn expand_rust_use(node: Node, source: &[u8], prefix: &str, paths: &mut Vec<String>) {
+    let join = |path: &str| match (prefix, path) {
+        ("", path) => path.to_string(),
+        (prefix, "self") => prefix.to_string(),
+        (prefix, path) => format!("{prefix}::{path}"),
+    };
+    match node.kind() {
+        "line_comment" | "block_comment" => {}
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                expand_rust_use(child, source, prefix, paths);
+            }
+        }
+        "scoped_use_list" => {
+            let prefix = node.child_by_field_name("path").map_or_else(
+                || prefix.to_string(),
+                |path| join(&rust_path_text(path, source)),
+            );
+            if let Some(list) = node.child_by_field_name("list") {
+                expand_rust_use(list, source, &prefix, paths);
+            }
+        }
+        "use_as_clause" => {
+            if let Some(path) = node.child_by_field_name("path") {
+                expand_rust_use(path, source, prefix, paths);
+            }
+        }
+        _ => paths.push(join(&rust_path_text(node, source))),
+    }
+}
+
+/// Rewrites a `self::`/`super::` path used inside inline modules so that it is
+/// relative to the module of the file.
+fn file_relative_rust_path(path: &str, inline: &[String]) -> String {
+    let segments = path.split("::").collect::<Vec<_>>();
+    let ups = segments.iter().take_while(|name| **name == "super").count();
+    if inline.is_empty() || (ups == 0 && segments[0] != "self") {
+        return path.to_string();
+    }
+    let rest = &segments[ups.max(1)..];
+    let mut parts = Vec::new();
+    if ups > inline.len() {
+        parts.resize(ups - inline.len(), "super");
+    } else {
+        parts.push("self");
+        parts.extend(inline[..inline.len() - ups].iter().map(String::as_str));
+    }
+    parts.extend(rest);
+    parts.join("::")
 }
 
 fn walk_ts_like_deps(node: Node, source: &[u8], imports: &mut Vec<ImportRef>) {
@@ -610,7 +721,7 @@ fn line_deps(
     }
 }
 
-fn is_relative_specifier(module: &str) -> bool {
+pub(crate) fn is_relative_specifier(module: &str) -> bool {
     module.starts_with("./") || module.starts_with("../")
 }
 
@@ -630,7 +741,7 @@ fn resolve_ts_js_specifier(
     None
 }
 
-fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<Utf8PathBuf> {
+pub(crate) fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<Utf8PathBuf> {
     const TS_FIRST: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
     const JS_FIRST: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
     let extensions = if prefer_javascript {
@@ -656,7 +767,7 @@ fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<Utf8PathBuf
     candidates
 }
 
-fn normalize_relative_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
+pub(crate) fn normalize_relative_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
     let mut out = Utf8PathBuf::new();
     for component in path.components() {
         match component {
@@ -671,14 +782,6 @@ fn normalize_relative_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
         }
     }
     Some(out)
-}
-
-fn clean_rust_use(text: &str) -> String {
-    text.trim()
-        .trim_start_matches("use")
-        .trim()
-        .trim_end_matches(';')
-        .to_string()
 }
 
 fn literal_module(node: Node, source: &[u8]) -> Option<String> {
@@ -984,6 +1087,19 @@ mod tests {
         assert_eq!(resolved(&deps[2]), vec![Some(2), Some(3)]);
         let (_, reverse) = build_graph(&deps);
         assert_eq!(reverse.get(&3), Some(&vec![0, 4, 5]));
+    }
+
+    #[test]
+    fn jsx_does_not_hide_the_imports_after_it() {
+        let text = "export function Row(p) {\n  return <ul>{p.items.map((i) => <li key={i.id}>{i.a} · {format(i.date, { zone: \"UTC\" })}</li>)}{p.b ? <b>it's</b> : null}</ul>;\n}\nimport { quote } from \"./quote\";\n";
+        for path in ["row.tsx", "row.jsx", "row.js"] {
+            let deps = extract_ts_like_deps(0, &Utf8PathBuf::from(path), text).unwrap();
+            assert_eq!(deps.imports.len(), 1, "{path}");
+            assert_eq!(deps.imports[0].module, "./quote");
+        }
+        let cast = "const a = <string>b;\nimport c from './c';\n";
+        let deps = extract_ts_like_deps(0, &Utf8PathBuf::from("cast.ts"), cast).unwrap();
+        assert_eq!(deps.imports.len(), 1);
     }
 
     #[test]

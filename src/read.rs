@@ -109,7 +109,12 @@ pub fn read_text_with_level(
         bail!("hash mismatch");
     }
     let bytes = match max_bytes {
-        Some(max_bytes) => &bytes[..bytes.len().min(max_bytes)],
+        // The cap counts from the first requested line, not from the file start.
+        Some(max_bytes) => {
+            let first_line = lines.map(parse_line_range).transpose()?.map_or(1, |r| r.0);
+            let start = line_start(&bytes, first_line);
+            &bytes[..start.saturating_add(max_bytes).min(bytes.len())]
+        }
         None => &bytes,
     };
     let content = String::from_utf8_lossy(bytes);
@@ -448,6 +453,19 @@ fn format_lines(content: &[ReadLine], range: Option<&str>) -> Result<String> {
     Ok(out)
 }
 
+/// Byte offset of a 1-based line, or the end of the file past the last line.
+fn line_start(bytes: &[u8], line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(line - 2)
+        .map_or(bytes.len(), |(at, _)| at + 1)
+}
+
 fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
     let Some((start, end)) = raw.split_once('-') else {
         let line = raw.parse::<usize>().context("invalid line number")?;
@@ -466,6 +484,33 @@ fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_cap_counts_from_the_first_requested_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let text = (1..=100)
+            .map(|n| format!("line{n:03}\n"))
+            .collect::<String>();
+        std::fs::write(temp.path().join("long.txt"), text).unwrap();
+        let read = |lines, max_bytes| {
+            super::read_text(
+                temp.path(),
+                camino::Utf8Path::new("long.txt"),
+                lines,
+                max_bytes,
+                None,
+            )
+            .unwrap()
+        };
+        // 8 bytes per line: the cap keeps two whole lines, wherever the range starts.
+        assert_eq!(read(Some("90-95"), Some(16)), "90: line090\n91: line091\n");
+        assert_eq!(
+            read(Some("90-91"), Some(6500)),
+            "90: line090\n91: line091\n"
+        );
+        assert_eq!(read(Some("90"), Some(6500)), "90: line090\n");
+        assert_eq!(read(None, Some(16)), "1: line001\n2: line002\n");
+    }
+
     #[test]
     fn compact_preserves_multiline_function_signatures() {
         let temp = tempfile::tempdir().unwrap();

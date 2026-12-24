@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::deps::{self, FileDeps};
 use crate::pathing::canonical_utf8;
+use crate::resolve;
 use crate::scanner;
 use crate::search;
 use crate::symbols::{self, Symbol};
@@ -29,7 +30,7 @@ pub fn same_path(a: &Utf8Path, b: &Utf8Path) -> bool {
 }
 
 // Increment when persisted indexing semantics change, even if the layout does not.
-pub const INDEX_VERSION: u32 = 10;
+pub const INDEX_VERSION: u32 = 11;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectIndex {
@@ -104,6 +105,8 @@ impl ProjectIndex {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         deps::resolve_relative_ts_js_imports(&mut deps_list, &files);
         deps::resolve_python_imports(&mut deps_list, &files);
+        resolve::resolve_ts_aliases(&mut deps_list, &files, &root);
+        resolve::resolve_rust_imports(&mut deps_list, &files, &root);
         let (deps_forward, deps_reverse) = deps::build_graph(&deps_list);
         let symbols_by_name = index_symbols_by_name(&symbol_list);
         Ok(Self {
@@ -161,8 +164,16 @@ impl ProjectIndex {
             .file_by_path(path)
             .map(|file| file.id)
             .unwrap_or_else(|| self.files.iter().map(|file| file.id).max().unwrap_or(0) + 1);
-        let bytes =
-            fs::read(&full_path).with_context(|| format!("failed to read {}", full_path))?;
+        let bytes = match fs::read(&full_path) {
+            Ok(bytes) => bytes,
+            Err(error) if scanner::is_denied(&error) => {
+                scanner::warn_skipped(&format!("{full_path}: {error}"));
+                return self.remove_file(path);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {full_path}"));
+            }
+        };
         if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
             return self.remove_file(path);
         }
@@ -231,6 +242,8 @@ impl ProjectIndex {
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
         deps::resolve_relative_ts_js_imports(&mut self.deps, &self.files);
         deps::resolve_python_imports(&mut self.deps, &self.files);
+        resolve::resolve_ts_aliases(&mut self.deps, &self.files, &self.root);
+        resolve::resolve_rust_imports(&mut self.deps, &self.files, &self.root);
         let (deps_forward, deps_reverse) = deps::build_graph(&self.deps);
         self.deps_forward = deps_forward;
         self.deps_reverse = deps_reverse;
@@ -266,7 +279,16 @@ fn extract_symbols(id: FileId, path: &Utf8PathBuf, text: &str) -> Result<Vec<Sym
 }
 
 fn index_source_file(root: &Utf8PathBuf, id: FileId, path: &Path) -> Result<Option<IndexedFile>> {
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if scanner::is_denied(&error) => {
+            scanner::warn_skipped(&format!("{}: {error}", path.display()));
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
     if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
         return Ok(None);
     }
@@ -475,6 +497,231 @@ mod tests {
 
         assert_eq!(index.deps_forward.get(&app), Some(&vec![util]));
         assert_eq!(index.deps_reverse.get(&util), Some(&vec![app]));
+    }
+
+    /// Importers of `target` once a project made of `files` is indexed.
+    fn importers(files: &[(&str, &str)], target: &str) -> Vec<String> {
+        let temp = tempfile::tempdir().unwrap();
+        write_project(temp.path(), files);
+        importers_of(&ProjectIndex::build(temp.path()).unwrap(), target)
+    }
+
+    fn write_project(root: &std::path::Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    fn importers_of(index: &ProjectIndex, target: &str) -> Vec<String> {
+        let mut paths = crate::deps::reverse_deps_for_file(index, &Utf8PathBuf::from(target))
+            .into_iter()
+            .map(|path| path.as_str().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn rdeps_follow_tsconfig_path_aliases() {
+        let files = [
+            (
+                "tsconfig.json",
+                "{\n  // aliases\n  \"compilerOptions\": { /* app */ \"paths\": { \"@/*\": [\"./src/*\"], },\n  },\n}\n",
+            ),
+            ("src/lib/site.ts", "export const site = 1;\n"),
+            ("src/ui/index.tsx", "export const Ui = 1;\n"),
+            (
+                "src/app/page.tsx",
+                "import { site } from \"@/lib/site\";\nimport { Ui } from '@/ui';\nimport x from '@scope/lib/site';\n",
+            ),
+            (
+                "tests/site.test.ts",
+                "import { site } from '../src/lib/site';\n",
+            ),
+        ];
+        assert_eq!(
+            importers(&files, "src/lib/site.ts"),
+            ["src/app/page.tsx", "tests/site.test.ts"]
+        );
+        assert_eq!(importers(&files, "src/ui/index.tsx"), ["src/app/page.tsx"]);
+    }
+
+    #[test]
+    fn ts_aliases_use_the_nearest_config_its_parents_and_base_url() {
+        let files = [
+            (
+                "tsconfig.base.json",
+                r##"{"compilerOptions": {"baseUrl": "packages", "paths": {"#shared/*": ["missing/*", "shared/src/*"], "#one": ["shared/src/one.ts"]}}}"##,
+            ),
+            (
+                "packages/web/tsconfig.json",
+                r#"{"extends": "../../tsconfig.base"}"#,
+            ),
+            (
+                "packages/api/tsconfig.json",
+                r##"{"extends": "../../tsconfig.base.json", "compilerOptions": {"paths": {"#shared/*": ["./api/local/*"]}}}"##,
+            ),
+            ("packages/shared/src/one.ts", "export const one = 1;\n"),
+            ("packages/shared/src/two.ts", "export const two = 1;\n"),
+            ("packages/api/local/two.ts", "export const two = 2;\n"),
+            (
+                "packages/web/a.ts",
+                "import '#one';\nimport '#shared/two';\n",
+            ),
+            ("packages/web/b.ts", "import 'shared/src/two';\n"),
+            ("packages/api/a.ts", "import '#shared/two';\n"),
+        ];
+        assert_eq!(
+            importers(&files, "packages/shared/src/one.ts"),
+            ["packages/web/a.ts"]
+        );
+        assert_eq!(
+            importers(&files, "packages/shared/src/two.ts"),
+            ["packages/web/a.ts", "packages/web/b.ts"]
+        );
+        assert_eq!(
+            importers(&files, "packages/api/local/two.ts"),
+            ["packages/api/a.ts"]
+        );
+    }
+
+    #[test]
+    fn editing_tsconfig_updates_alias_rdeps() {
+        let temp = tempfile::tempdir().unwrap();
+        write_project(
+            temp.path(),
+            &[
+                ("tsconfig.json", "{}"),
+                ("src/a.ts", "export const a = 1;\n"),
+                ("main.ts", "import { a } from '~/a';\n"),
+            ],
+        );
+        let mut index = ProjectIndex::build(temp.path()).unwrap();
+        assert!(importers_of(&index, "src/a.ts").is_empty());
+        let config = r#"{"compilerOptions": {"paths": {"~/*": ["src/*"]}}}"#;
+        fs::write(temp.path().join("tsconfig.json"), config).unwrap();
+        index.upsert_file(&"tsconfig.json".into()).unwrap();
+        assert_eq!(importers_of(&index, "src/a.ts"), ["main.ts"]);
+    }
+
+    #[test]
+    fn rdeps_follow_rust_crate_super_and_mod_paths() {
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"my-app\"\n"),
+            ("src/main.rs", "mod usage;\nmod net;\nfn main() {}\n"),
+            (
+                "src/usage.rs",
+                "pub struct Input;\n#[cfg(test)]\nmod tests { use super::*; }\n",
+            ),
+            ("src/net/mod.rs", "pub mod http;\npub mod tcp;\n"),
+            (
+                "src/net/http.rs",
+                "use std::fmt;\nuse crate::{net::tcp::{self, Conn as C}, usage::Input};\n",
+            ),
+            (
+                "src/net/tcp.rs",
+                "pub struct Conn;\nfn f() { crate::usage::log(); super::http::g(); }\n",
+            ),
+        ];
+        assert_eq!(
+            importers(&files, "src/usage.rs"),
+            ["src/main.rs", "src/net/http.rs", "src/net/tcp.rs"]
+        );
+        assert_eq!(
+            importers(&files, "src/net/tcp.rs"),
+            ["src/net/http.rs", "src/net/mod.rs"]
+        );
+        assert_eq!(
+            importers(&files, "src/net/http.rs"),
+            ["src/net/mod.rs", "src/net/tcp.rs"]
+        );
+        assert_eq!(importers(&files, "src/net/mod.rs"), ["src/main.rs"]);
+    }
+
+    #[test]
+    fn rdeps_follow_rust_imports_between_workspace_crates_and_tests() {
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            (
+                "crates/uci-core/Cargo.toml",
+                "[package]\nname = \"uci-core\"\n",
+            ),
+            (
+                "crates/uci-core/src/lib.rs",
+                "pub mod host;\npub struct Root;\n",
+            ),
+            ("crates/uci-core/src/host.rs", "pub struct Host;\n"),
+            (
+                "crates/uci-core/tests/host.rs",
+                "mod common;\nuse uci_core::host::Host;\n",
+            ),
+            ("crates/uci-core/tests/common/mod.rs", "pub fn setup() {}\n"),
+            ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\n"),
+            (
+                "crates/cli/src/main.rs",
+                "use uci_core::{Root, host::Host};\nuse serde::Serialize;\n",
+            ),
+        ];
+        assert_eq!(
+            importers(&files, "crates/uci-core/src/host.rs"),
+            [
+                "crates/cli/src/main.rs",
+                "crates/uci-core/src/lib.rs",
+                "crates/uci-core/tests/host.rs"
+            ]
+        );
+        assert_eq!(
+            importers(&files, "crates/uci-core/src/lib.rs"),
+            ["crates/cli/src/main.rs"]
+        );
+        assert_eq!(
+            importers(&files, "crates/uci-core/tests/common/mod.rs"),
+            ["crates/uci-core/tests/host.rs"]
+        );
+    }
+
+    #[test]
+    fn inline_rust_modules_are_not_mistaken_for_files() {
+        let files = [
+            ("src/lib.rs", "mod a;\nmod tests { use super::a::A; }\n"),
+            (
+                "src/a.rs",
+                "pub struct A;\nmod b { use super::A; use super::super::c; }\n",
+            ),
+            ("src/c.rs", "\n"),
+            ("src/tests.rs", "\n"),
+        ];
+        assert_eq!(importers(&files, "src/a.rs"), ["src/lib.rs"]);
+        assert_eq!(importers(&files, "src/c.rs"), ["src/a.rs"]);
+        assert!(importers(&files, "src/tests.rs").is_empty());
+    }
+
+    #[test]
+    fn unreadable_folders_and_files_do_not_block_indexing() {
+        let temp = tempfile::tempdir().unwrap();
+        write_project(
+            temp.path(),
+            &[
+                ("main.rs", "fn main() {}\n"),
+                ("locked/hidden.rs", "fn hidden() {}\n"),
+                ("secret.rs", "fn secret() {}\n"),
+            ],
+        );
+        let folder = crate::scanner::test_support::deny(&temp.path().join("locked"));
+        let file = crate::scanner::test_support::deny(&temp.path().join("secret.rs"));
+        let built = ProjectIndex::build(temp.path());
+        let refreshed = built.as_ref().ok().map(|index| {
+            let mut copy = ProjectIndex::build(index.root.as_std_path()).unwrap();
+            crate::watcher::LiveWatcher::new(&index.root).refresh(&mut copy)
+        });
+        drop((folder, file));
+
+        let index = built.unwrap();
+        assert_eq!(index.files.len(), 1);
+        assert_eq!(index.files[0].path, "main.rs");
+        refreshed.unwrap().unwrap();
     }
 
     #[test]

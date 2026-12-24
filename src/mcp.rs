@@ -584,7 +584,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_bundle",
-            "Run multiple read-only RepoLens tools in one call.",
+            "Run multiple read-only RepoLens tools in one call. Each entry returns a result or its own error; a failed operation does not affect the others.",
             schema(json!({"ops": {"type": "array", "maxItems": 10, "items": {"type": "object", "required": ["tool"], "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}}}})).required(["ops"]),
         ),
         tool(
@@ -888,13 +888,10 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             let lines = get_optional_str(&args, "lines")?;
             let max_bytes = get_usize(&args, "max_bytes")?;
             let hash = get_optional_str(&args, "hash")?;
-            json!(read::read_text(
-                index.root.as_std_path(),
-                &path,
-                lines,
-                max_bytes,
-                hash
-            )?)
+            json!(
+                read::read_text(index.root.as_std_path(), &path, lines, max_bytes, hash)
+                    .map_err(|error| suggest_paths(index, &path, error))?
+            )
         }
         "repolens_outline" => {
             let index = state.index_for_args(&args)?;
@@ -953,12 +950,21 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             if ops.len() > 10 {
                 return Err(anyhow!("bundle accepts at most 10 operations"));
             }
-            let mut results = Vec::new();
+            // Refuse the whole bundle before running anything if it could write.
             for op in ops {
-                let tool = get_str(op, "tool")?;
-                if tool == "repolens_bundle" {
-                    return Err(anyhow!("nested bundle is not allowed"));
+                match op.get("tool").and_then(Value::as_str) {
+                    Some("repolens_bundle") => {
+                        return Err(anyhow!("nested bundle is not allowed"));
+                    }
+                    Some("repolens_edit" | "repolens_switch_workspace") => {
+                        return Err(anyhow!("bundle only accepts read-only tools"));
+                    }
+                    _ => {}
                 }
+            }
+            // Past that point an operation fails alone: the others still answer.
+            let mut run = |op: &Value| -> Result<Value> {
+                let tool = get_str(op, "tool")?;
                 if !matches!(
                     tool,
                     "repolens_status"
@@ -973,7 +979,7 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                         | "repolens_rdeps"
                         | "repolens_changes"
                 ) {
-                    return Err(anyhow!("bundle only accepts read-only tools"));
+                    return Err(anyhow!("unknown read-only tool: {tool}"));
                 }
                 let mut arguments = op.get("arguments").cloned().unwrap_or(Value::Null);
                 if let Some(root) = &workspace_root
@@ -989,16 +995,56 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                         .unwrap_or_default();
                     record_call(state, tool, &arguments, bytes_out);
                 }
-                results.push(json!({
-                    "tool": tool,
-                    "result": result
-                }));
-            }
+                Ok(result)
+            };
+            let results = ops
+                .iter()
+                .map(|op| {
+                    let tool = op.get("tool").cloned().unwrap_or(Value::Null);
+                    match run(op) {
+                        Ok(result) => json!({"tool": tool, "result": result}),
+                        Err(error) => json!({"tool": tool, "error": error.to_string()}),
+                    }
+                })
+                .collect::<Vec<_>>();
             json!(results)
         }
         other => return Err(anyhow!("unknown tool: {other}")),
     };
     Ok(value)
+}
+
+/// Agents often guess a folder: name the indexed files with the same file name.
+fn suggest_paths(
+    index: &crate::index::ProjectIndex,
+    path: &Utf8PathBuf,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let missing = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let Some(name) = path.file_name().filter(|_| missing) else {
+        return error;
+    };
+    let matches = index
+        .files
+        .iter()
+        .filter(|file| {
+            file.path
+                .file_name()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+        })
+        .take(3)
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        anyhow!("{error}: file not found")
+    } else {
+        anyhow!(
+            "{error}: file not found; did you mean: {}",
+            matches.join(", ")
+        )
+    }
 }
 
 fn ensure_object(value: &mut Value) -> Result<()> {
@@ -1463,6 +1509,41 @@ mod tests {
         let index = state.index_for_args(&json!({})).unwrap();
         assert!(!crate::symbols::find(index, "after", 10).is_empty());
         assert!(crate::symbols::find(index, "before", 10).is_empty());
+    }
+
+    #[test]
+    fn bundle_reports_a_failed_operation_and_keeps_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("src")).unwrap();
+        fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        let args = json!({"ops": [
+            {"tool": "repolens_read", "arguments": {"path": "lib/main.rs"}},
+            {"tool": "repolens_nope"},
+            {"tool": "repolens_read", "arguments": {"path": "src/main.rs"}},
+        ]});
+        let result = super::call_tool_raw(&mut state, "repolens_bundle", args).unwrap();
+        assert_eq!(result.as_array().unwrap().len(), 3);
+        assert_eq!(result[0]["tool"], "repolens_read");
+        assert!(result[0].get("result").is_none());
+        let error = result[0]["error"].as_str().unwrap().replace('\\', "/");
+        assert!(error.contains("failed to read"), "{error}");
+        assert!(error.contains("did you mean: src/main.rs"), "{error}");
+        assert!(result[1]["error"].is_string());
+        assert_eq!(result[2]["result"], "1: fn main() {}\n");
+        assert!(result[2].get("error").is_none());
+    }
+
+    #[test]
+    fn bundle_with_an_edit_runs_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        // The first operation is invalid: it must not even be tried.
+        for tool in ["repolens_edit", "repolens_switch_workspace"] {
+            let args = json!({"ops": [{"tool": "repolens_search"}, {"tool": tool}]});
+            let err = super::call_tool_raw(&mut state, "repolens_bundle", args).unwrap_err();
+            assert!(err.to_string().contains("read-only"), "{err}");
+        }
     }
 
     #[test]

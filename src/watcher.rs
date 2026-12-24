@@ -243,7 +243,10 @@ impl LiveWatcher {
         let mut source_changes = Vec::new();
         for path in changed {
             if !indexed.contains_key(path.as_str()) {
-                let bytes = fs::read(index.root.join(&path))?;
+                let bytes = match fs::read(index.root.join(&path)) {
+                    Err(error) if scanner::is_denied(&error) => continue,
+                    result => result?,
+                };
                 if scanner::looks_binary(&bytes) {
                     continue;
                 }

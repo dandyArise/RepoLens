@@ -478,6 +478,8 @@ repolens read src/main.rs . --level compact
 repolens read src/main.rs . --level aggressive
 ```
 
+With `--lines`, `--max-bytes` counts from the first requested line.
+
 Read levels:
 
 - `normal`: current behavior, full text with optional line range.
@@ -554,6 +556,12 @@ repolens deps src/app.ts .
 repolens deps main.py .
 repolens rdeps src/utils.ts .
 ```
+
+Resolved to files of the project, hence visible in `rdeps`:
+
+- TypeScript and JavaScript: relative imports, and the `paths` / `baseUrl` aliases of the nearest `tsconfig.json` or `jsconfig.json` (relative `extends` included).
+- Rust: `mod x;`, `use` and inline `crate::` / `super::` paths, and library crates of the same repository. Paths written inside macro calls and `#[path]` modules are not followed.
+- Python: absolute and relative imports.
 
 Currently extracts:
 
@@ -930,7 +938,7 @@ Bundle example:
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repolens_bundle","arguments":{"ops":[{"tool":"repolens_status","arguments":{}},{"tool":"repolens_search","arguments":{"query":"ProjectIndex","limit":3}}]}}}
 ```
 
-If `workspaceRoot` is passed to `repolens_bundle`, nested ops inherit it unless an op supplies its own `workspaceRoot`. A bundle accepts at most 10 operations; larger bundles are rejected before any operation runs.
+If `workspaceRoot` is passed to `repolens_bundle`, nested ops inherit it unless an op supplies its own `workspaceRoot`. A bundle accepts at most 10 operations; larger bundles, and bundles containing an edit, are rejected before any operation runs. Each entry of the answer holds either a `result` or an `error`: a failed operation does not affect the others.
 
 ## Configuration ⚙️
 

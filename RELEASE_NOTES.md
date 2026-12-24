@@ -1,3 +1,14 @@
+# RepoLens v0.1.26
+
+Four fixes found by reviewing real usage history.
+
+- **`rdeps` and `deps` follow aliases and Rust modules.** TypeScript/JavaScript imports resolve through `paths` and `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (`extends` included). Rust resolves `mod x;`, `use` trees, inline `crate::`/`super::` paths and the library crates of the same repository. Imports placed after JSX are no longer lost. These cases used to return an empty list. Grouped Rust `use` statements are now listed one path per line by `deps`.
+- **`read` with both `lines` and `max_bytes` returns the requested lines.** The cap now counts from the first requested line instead of the start of the file.
+- **`repolens_bundle` survives a failed operation.** Each entry holds a `result` or an `error`. Bundles containing an edit are still refused before anything runs. When a file is missing, `repolens_read` suggests indexed files with the same name.
+- **An unreadable folder or file no longer blocks a project.** It is skipped with a warning on stderr.
+
+Indexes are rebuilt automatically on first use.
+
 # RepoLens v0.1.25
 
 ## One global MCP server for every project
