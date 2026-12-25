@@ -14,7 +14,7 @@ jobs:
         os:
           - windows-latest
           - ubuntu-latest
-          - macos-latest
+          - macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -23,7 +23,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: cargo test
+        if: runner.os == 'Windows'
+        run: cargo test
+      - name: cargo test (annotated)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          for i in 1 2 3 4 5; do
+            cargo test 2>&1 | tee test.log || { grep -A4 -E "panicked|^error" test.log | head -60 | sed "s/^/::error::/"; exit 1; }
+          done
       - run: cargo build --release --locked
       - name: Smoke release binary
         shell: bash
