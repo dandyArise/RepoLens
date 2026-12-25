@@ -27,9 +27,17 @@ pub struct SnapshotInfo {
 
 pub fn load_or_build(root: &Path) -> Result<ProjectIndex> {
     let root = canonical_utf8(root)?;
+    match load(&root)? {
+        Some(index) => Ok(index),
+        None => ProjectIndex::build(root.as_std_path()),
+    }
+}
+
+/// The saved index, unless it is missing, outdated or not allowed any more.
+fn load(root: &Utf8Path) -> Result<Option<ProjectIndex>> {
     let config = Config::load(root.as_std_path())?;
-    let binary_path = binary_index_path(&root);
-    let index_path = index_path(&root);
+    let binary_path = binary_index_path(root);
+    let index_path = index_path(root);
     if binary_is_current(&binary_path, &index_path)
         && let Ok(bytes) = mmap_file(&binary_path)
         && let Ok((index, _)) = bincode::serde::decode_from_slice::<ProjectIndex, _>(
@@ -40,22 +48,67 @@ pub fn load_or_build(root: &Path) -> Result<ProjectIndex> {
         && index.version == INDEX_VERSION
         && matches_sensitive_policy(&index, &config)
     {
-        return Ok(index);
+        return Ok(Some(index));
     }
 
-    match fs::read_to_string(&index_path) {
+    Ok(match fs::read_to_string(&index_path) {
         Ok(raw) => match serde_json::from_str::<ProjectIndex>(&raw) {
             Ok(index)
                 if index.root == root
                     && index.version == INDEX_VERSION
                     && matches_sensitive_policy(&index, &config) =>
             {
-                Ok(index)
+                Some(index)
             }
-            _ => ProjectIndex::build(root.as_std_path()),
+            _ => None,
         },
-        Err(_) => ProjectIndex::build(root.as_std_path()),
+        Err(_) => None,
+    })
+}
+
+/// Like `load_or_build`, for long-lived servers. The flag tells whether the
+/// index had to be built; it is then saved for the next server.
+pub fn open(root: &Path) -> Result<(ProjectIndex, bool)> {
+    let root = canonical_utf8(root)?;
+    match load(&root)? {
+        Some(index) => Ok((index, false)),
+        None => Ok((
+            save_compact(ProjectIndex::build(root.as_std_path())?)?,
+            true,
+        )),
     }
+}
+
+/// Saves a freshly built index and returns a compact copy. Building mixes the
+/// index with short-lived data in memory, which keeps about three times the
+/// needed space reserved; decoding into released memory does not.
+pub fn save_compact(index: ProjectIndex) -> Result<ProjectIndex> {
+    let binary = bincode::serde::encode_to_vec(&index, bincode::config::standard())?;
+    let root = index.root.clone();
+    drop(index);
+    // A read-only project still works, only without a saved index.
+    if let Err(error) = save_binary(&root, &binary) {
+        eprintln!("repolens: index not saved for {root}: {error:#}");
+    }
+    let (index, _) = bincode::serde::decode_from_slice(&binary, bincode::config::standard())?;
+    Ok(index)
+}
+
+/// Replaces `index.bin` in one step: another server may be reading it.
+fn save_binary(root: &Utf8Path, binary: &[u8]) -> Result<()> {
+    let dir = root.join(".repolens");
+    fs::create_dir_all(&dir).with_context(|| format!("failed to create {dir}"))?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n").with_context(|| format!("failed to write {ignore}"))?;
+    }
+    let path = binary_index_path(root);
+    let temporary = dir.join(format!("index.bin.{}.tmp", std::process::id()));
+    let result = fs::write(&temporary, binary).and_then(|()| fs::rename(&temporary, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.with_context(|| format!("failed to write {path}"))
 }
 
 fn matches_sensitive_policy(index: &ProjectIndex, config: &Config) -> bool {
@@ -183,7 +236,7 @@ mod tests {
 
     use crate::index::ProjectIndex;
 
-    use super::{binary_index_path, info, load_or_build, save};
+    use super::{binary_index_path, info, load_or_build, open, save};
 
     #[test]
     fn rebuilds_legacy_dependency_indexes_in_binary_and_json() {
@@ -224,6 +277,35 @@ mod tests {
                 Some(camino::Utf8Path::new("util.js"))
             );
         }
+    }
+
+    #[test]
+    fn open_saves_what_it_builds_for_the_next_server() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
+
+        let (index, built) = open(temp.path()).unwrap();
+        assert!(built);
+        assert_eq!(index.files.len(), 1);
+        assert!(binary_index_path(&index.root).exists());
+        // A server must not leave files behind that a `git add` would pick up.
+        let ignore = temp.path().join(".repolens/.gitignore");
+        assert_eq!(fs::read_to_string(ignore).unwrap().trim(), "*");
+
+        let (index, built) = open(temp.path()).unwrap();
+        assert!(!built);
+        assert_eq!(index.files.len(), 1);
+    }
+
+    #[test]
+    fn open_works_when_the_index_cannot_be_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(temp.path().join(".repolens"), "not a folder").unwrap();
+
+        let (index, built) = open(temp.path()).unwrap();
+        assert!(built);
+        assert_eq!(index.files.len(), 1);
     }
 
     #[test]

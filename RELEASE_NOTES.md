@@ -1,3 +1,19 @@
+# RepoLens v0.1.27
+
+The MCP server uses about a third of the memory. Private memory of one server after loading a project (Windows, peak while loading in brackets):
+
+| Project | v0.1.26 | v0.1.27, first server | v0.1.27, next servers |
+|---|---|---|---|
+| llama.cpp (4,900 files) | 426 MB (770) | 140 MB (639) | 123 MB (123) |
+| ComfyUI (1,300 files) | 189 MB (291) | 72 MB (239) | 63 MB (66) |
+
+- **An index is built once, then shared.** The server saves the index it builds in `.repolens/index.bin` and the next servers load it. `.repolens/.gitignore` keeps that folder out of git.
+- **Memory used while building is given back**, on the first call and after a large change.
+- **A project is loaded once**, not twice, on its first call.
+- **Unused projects leave memory** after 10 minutes without a call (`REPOLENS_IDLE_SECS`, `0` to never drop them). A server keeps at most 4 projects instead of 16. The next call loads the project again and picks up changes made meanwhile.
+- **Fixed a rare freeze on Windows** when a project stops being watched while files are still changing (`notify` 8.2.2).
+- Minified files no longer cause repeated full rebuilds.
+
 # RepoLens v0.1.26
 
 Four fixes found by reviewing real usage history.

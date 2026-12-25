@@ -305,7 +305,11 @@ How the project is chosen for each tool call:
 2. otherwise the project of the previous call in this session;
 3. otherwise the project containing the folder the client started the server in (nearest `.git`, `.hg`, `.svn`, `.jj`, `.repolens` or `.repolensrc.toml`, else the nearest `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, ...).
 
-A project without an index is indexed on first use. A drive root or your home
+A project without an index is indexed on first use, and the server saves that
+index in `.repolens/index.bin` (ignored by git) so that other servers load it
+instead of building their own. A server keeps at most 4 projects in memory and
+drops a project after 10 minutes without a call; the next call loads it again.
+`REPOLENS_IDLE_SECS` changes that delay (`0`: never drop). A drive root or your home
 folder is never indexed. Set `REPOLENS_MCP_STRICT=1` to restore the older
 behavior where only registered roots (pinned entries and `REPOLENS_MCP_ROOTS`)
 can be opened.

@@ -2,6 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -16,13 +18,17 @@ use crate::metrics::{self, Baseline, CallDetails};
 use crate::pathing::{canonical_utf8, detect_project_root, is_too_broad_root};
 use crate::{deps, doctor, edit, read, registry, search, snapshot, symbols, usage, watcher};
 
-const MAX_CACHED_ROOTS: usize = 16;
+const MAX_CACHED_ROOTS: usize = 4;
 const ROOTS_ENV: &str = "REPOLENS_MCP_ROOTS";
 /// `1` keeps the pre-global behavior for `repolens mcp` without a root:
 /// only registered roots (Codex config, `REPOLENS_MCP_ROOTS`) can be opened.
 const STRICT_ENV: &str = "REPOLENS_MCP_STRICT";
 /// `1` runs `doctor` (report only) when the server starts.
 pub const DOCTOR_ON_START_ENV: &str = "REPOLENS_DOCTOR_ON_START";
+/// Seconds without a call after which a project leaves memory (0: never).
+const IDLE_ENV: &str = "REPOLENS_IDLE_SECS";
+const IDLE_RELEASE_SECS: u64 = 600;
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum delay between two registry updates for the same project.
 const REGISTRY_TOUCH_INTERVAL_SECS: u64 = 600;
 
@@ -67,26 +73,69 @@ pub fn serve(root: Option<&Path>, options: ServeOptions) -> Result<()> {
     if options.doctor_on_start || env_flag(DOCTOR_ON_START_ENV) {
         std::thread::spawn(doctor::log_startup_report);
     }
-    let stdin = io::stdin();
     // JSON serialization emits many small writes, especially when escaping
     // large text blocks. Batch them, but flush every complete RPC response.
     let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    // Reading on another thread lets the server free memory between requests.
+    let (sender, lines) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    answer_requests(&mut state, &lines, &mut stdout, idle_release_delay())
+}
+
+/// Answers requests until the client closes its side, and drops the projects
+/// left unused for `idle`.
+fn answer_requests(
+    state: &mut ServerState,
+    lines: &mpsc::Receiver<io::Result<String>>,
+    stdout: &mut impl Write,
+    idle: Duration,
+) -> Result<()> {
+    loop {
+        let line = if state.indexes.is_empty() || idle.is_zero() {
+            lines
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            lines.recv_timeout(idle.min(IDLE_CHECK_INTERVAL))
+        };
+        let line = match line {
+            Ok(line) => line?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                state.release_idle(idle);
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
         if line.trim().is_empty() {
             continue;
         }
         if is_notification(&line) {
             continue;
         }
-        let response = handle_line(&mut state, &line);
-        serde_json::to_writer(&mut stdout, &response)?;
+        let response = handle_line(state, &line);
+        serde_json::to_writer(&mut *stdout, &response)?;
         stdout.write_all(b"\n")?;
         stdout.flush()?;
+        // A busy session on one project must not keep the others.
+        if !idle.is_zero() {
+            state.release_idle(idle);
+        }
     }
+}
 
-    Ok(())
+fn idle_release_delay() -> Duration {
+    let seconds = std::env::var(IDLE_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(IDLE_RELEASE_SECS);
+    Duration::from_secs(seconds)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -117,6 +166,7 @@ struct ServerState {
     cache_order: VecDeque<String>,
     snapshot_stamps: HashMap<String, Vec<Option<(std::time::SystemTime, u64)>>>,
     watchers: HashMap<String, watcher::LiveWatcher>,
+    last_used: HashMap<String, Instant>,
 }
 
 impl ServerState {
@@ -144,6 +194,7 @@ impl ServerState {
             cache_order: VecDeque::new(),
             snapshot_stamps: HashMap::new(),
             watchers: HashMap::new(),
+            last_used: HashMap::new(),
         };
         state.refresh_allowed_roots();
         Ok(state)
@@ -196,36 +247,29 @@ impl ServerState {
         codex_config_path: Option<PathBuf>,
     ) -> Result<Self> {
         let root = canonical_utf8(root)?;
-        let live_watcher = watcher::LiveWatcher::new(&root);
-        let index = snapshot::load_or_build(root.as_std_path())?;
-        let active_root = index.root.clone();
+        let active_root = root;
         let mut allowed = HashMap::new();
         add_allowed_root(&mut allowed, active_root.clone());
         for allowed_root in allowed_roots {
             add_allowed_root(&mut allowed, allowed_root);
         }
 
-        let mut indexes = HashMap::new();
-        let key = root_key(&active_root);
-        indexes.insert(key.clone(), index);
-        let mut cache_order = VecDeque::new();
-        cache_order.push_back(key.clone());
-        let watchers = HashMap::from([(key, live_watcher)]);
-
         let mut state = Self {
             global: false,
             usage_enabled: false,
             registry_path: None,
             registry_touched: HashMap::new(),
-            active_root: Some(active_root),
+            active_root: Some(active_root.clone()),
             fixed_allowed_roots: allowed.clone(),
             allowed_roots: allowed,
             codex_config_path,
-            indexes,
-            cache_order,
+            indexes: HashMap::new(),
+            cache_order: VecDeque::new(),
             snapshot_stamps: HashMap::new(),
-            watchers,
+            watchers: HashMap::new(),
+            last_used: HashMap::new(),
         };
+        state.open_root(&active_root)?;
         state.refresh_allowed_roots();
         Ok(state)
     }
@@ -251,15 +295,37 @@ impl ServerState {
         let root = self.allowed_root(root)?;
         let key = root_key(&root);
         if !self.indexes.contains_key(&key) {
-            let live_watcher = watcher::LiveWatcher::new(&root);
-            let index = snapshot::load_or_build(root.as_std_path())?;
-            self.indexes.insert(key.clone(), index);
-            self.watchers.insert(key.clone(), live_watcher);
+            self.open_root(&root)?;
         }
         self.active_root = Some(root);
         self.touch_cache_key(key);
         self.evict_inactive_roots();
         Ok(())
+    }
+
+    fn open_root(&mut self, root: &Utf8Path) -> Result<()> {
+        let key = root_key(root);
+        self.forget(&key);
+        // Both start before the load, so that no change is missed.
+        let mut stamp = snapshot::stamp(root);
+        let live_watcher = watcher::LiveWatcher::new(root);
+        let (index, built) = snapshot::open(root.as_std_path())?;
+        if built {
+            stamp = snapshot::stamp(root);
+        }
+        self.indexes.insert(key.clone(), index);
+        self.snapshot_stamps.insert(key.clone(), stamp);
+        self.watchers.insert(key.clone(), live_watcher);
+        self.touch_cache_key(key);
+        Ok(())
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.indexes.remove(key);
+        self.snapshot_stamps.remove(key);
+        self.watchers.remove(key);
+        self.last_used.remove(key);
+        self.cache_order.retain(|cached| cached != key);
     }
 
     fn refresh_allowed_roots(&mut self) {
@@ -286,6 +352,8 @@ impl ServerState {
             .retain(|key, _| self.allowed_roots.contains_key(key));
         self.cache_order
             .retain(|key| self.allowed_roots.contains_key(key));
+        self.last_used
+            .retain(|key, _| self.allowed_roots.contains_key(key));
         if self
             .active_root
             .as_ref()
@@ -309,19 +377,22 @@ impl ServerState {
         self.touch_registry(&active_root);
         let active_root = &active_root;
         let key = root_key(active_root);
-        let stamp = snapshot::stamp(active_root);
-        if self.snapshot_stamps.get(&key) != Some(&stamp) {
-            let index = snapshot::load_or_build(active_root.as_std_path())?;
-            self.indexes.insert(key.clone(), index);
-            self.snapshot_stamps.insert(key.clone(), stamp);
-            // A replacement snapshot can itself predate source edits.
-            self.watchers
-                .insert(key.clone(), watcher::LiveWatcher::new(active_root));
-        }
-        if let (Some(watcher), Some(index)) =
-            (self.watchers.get_mut(&key), self.indexes.get_mut(&key))
+        if !self.indexes.contains_key(&key)
+            || self.snapshot_stamps.get(&key) != Some(&snapshot::stamp(active_root))
         {
-            watcher.refresh(index)?;
+            self.open_root(active_root)?;
+            self.evict_inactive_roots();
+        }
+        self.touch_cache_key(key.clone());
+        let rebuilt = match (self.watchers.get_mut(&key), self.indexes.get_mut(&key)) {
+            (Some(watcher), Some(index)) => watcher.refresh(index)?,
+            _ => false,
+        };
+        if rebuilt && let Some(index) = self.indexes.remove(&key) {
+            self.indexes
+                .insert(key.clone(), snapshot::save_compact(index)?);
+            self.snapshot_stamps
+                .insert(key.clone(), snapshot::stamp(active_root));
         }
         self.indexes
             .get(&key)
@@ -346,8 +417,22 @@ impl ServerState {
         })
     }
 
+    /// Drops the projects unused for `idle`. The next call loads them again.
+    fn release_idle(&mut self, idle: Duration) {
+        let unused = self
+            .last_used
+            .iter()
+            .filter(|(_, used)| used.elapsed() >= idle)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in unused {
+            self.forget(&key);
+        }
+    }
+
     fn touch_cache_key(&mut self, key: String) {
         self.cache_order.retain(|cached| cached != &key);
+        self.last_used.insert(key.clone(), Instant::now());
         self.cache_order.push_back(key);
     }
 
@@ -364,9 +449,7 @@ impl ServerState {
                 self.cache_order.push_back(candidate);
                 break;
             }
-            self.indexes.remove(&candidate);
-            self.snapshot_stamps.remove(&candidate);
-            self.watchers.remove(&candidate);
+            self.forget(&candidate);
         }
     }
 }
@@ -1179,10 +1262,128 @@ mod tests {
         );
     }
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
 
     use super::{MAX_CACHED_ROOTS, ServerState, handle_line, is_notification, tools};
+
+    /// Adds a word that no file contains: it is lost as soon as the project is
+    /// loaded or built again.
+    fn mark(state: &mut ServerState) {
+        let index = state.indexes.values_mut().next().unwrap();
+        index.words.insert("only_in_memory".into(), vec![0]);
+    }
+
+    fn is_marked(state: &mut ServerState) -> bool {
+        let index = state.index_for_args(&json!({})).unwrap();
+        index.words.contains_key("only_in_memory")
+    }
+
+    #[test]
+    fn a_project_is_loaded_once() {
+        let first = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("a.py"), "token\n").unwrap();
+        let mut state = ServerState::with_allowed_roots(first.path(), []).unwrap();
+        mark(&mut state);
+        assert!(is_marked(&mut state));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = project(temp.path(), "other");
+        let mut state = ServerState::global(None).unwrap();
+        state.switch_root(&root).unwrap();
+        mark(&mut state);
+        assert!(is_marked(&mut state));
+    }
+
+    #[test]
+    fn a_large_change_is_saved_without_reloading_in_a_loop() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.py"), "token\n").unwrap();
+        let mut first = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        let mut second = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        await_search(&mut first, "token", 1);
+        await_search(&mut second, "token", 1);
+        for number in 0..40 {
+            fs::write(temp.path().join(format!("n{number}.py")), "bulk_token\n").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for state in [&mut first, &mut second] {
+            while state.index_for_args(&json!({})).unwrap().files.len() != 41 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let (saved, built) = crate::snapshot::open(temp.path()).unwrap();
+        assert!(!built);
+        assert_eq!(saved.files.len(), 41);
+
+        // Let late file events and the other server's save settle first.
+        std::thread::sleep(Duration::from_millis(500));
+        for _ in 0..2 {
+            first.index_for_args(&json!({})).unwrap();
+            second.index_for_args(&json!({})).unwrap();
+        }
+        mark(&mut first);
+        mark(&mut second);
+        for _ in 0..3 {
+            assert!(is_marked(&mut first));
+            assert!(is_marked(&mut second));
+        }
+    }
+
+    #[test]
+    fn files_left_out_of_the_index_do_not_trigger_a_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.py"), "token\n").unwrap();
+        for number in 0..40 {
+            fs::write(
+                temp.path().join(format!("d{number}.json")),
+                "x".repeat(5000),
+            )
+            .unwrap();
+        }
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        mark(&mut state);
+        assert!(is_marked(&mut state));
+    }
+
+    #[test]
+    fn idle_projects_leave_memory_and_come_back() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.py"), "before_idle\n").unwrap();
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        await_search(&mut state, "before_idle", 1);
+
+        state.release_idle(Duration::from_secs(600));
+        assert_eq!(state.indexes.len(), 1);
+        state.release_idle(Duration::ZERO);
+        assert!(state.indexes.is_empty());
+        assert!(state.watchers.is_empty());
+
+        fs::write(temp.path().join("a.py"), "changed_while_idle\n").unwrap();
+        await_search(&mut state, "changed_while_idle", 1);
+        await_search(&mut state, "before_idle", 0);
+    }
+
+    #[test]
+    fn a_waiting_server_frees_idle_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.py"), "token\n").unwrap();
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        let (sender, lines) = std::sync::mpsc::sync_channel(1);
+        let client = std::thread::spawn(move || {
+            let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repolens_status","arguments":{}}}"#;
+            sender.send(Ok(call.to_string())).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+        let mut output = Vec::new();
+        super::answer_requests(&mut state, &lines, &mut output, Duration::from_millis(100))
+            .unwrap();
+        client.join().unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("files"));
+        assert!(state.indexes.is_empty());
+    }
 
     fn await_search(state: &mut ServerState, query: &str, expected: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

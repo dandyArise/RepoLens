@@ -151,7 +151,8 @@ impl LiveWatcher {
             .collect()
     }
 
-    pub fn refresh(&mut self, index: &mut ProjectIndex) -> Result<()> {
+    /// Applies pending changes. Returns whether the whole index was rebuilt.
+    pub fn refresh(&mut self, index: &mut ProjectIndex) -> Result<bool> {
         let mut changes = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *pending)
@@ -170,7 +171,7 @@ impl LiveWatcher {
             self.last_rules_check = std::time::Instant::now();
         }
         if !changes.reconcile && !changes.rebuild && changes.paths.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.last_check = std::time::Instant::now();
         let result = self.apply(index, &changes);
@@ -184,10 +185,10 @@ impl LiveWatcher {
         result
     }
 
-    fn apply(&self, index: &mut ProjectIndex, changes: &PendingChanges) -> Result<()> {
+    fn apply(&self, index: &mut ProjectIndex, changes: &PendingChanges) -> Result<bool> {
         if changes.rebuild {
             *index = ProjectIndex::build(index.root.as_std_path())?;
-            return Ok(());
+            return Ok(true);
         }
         // Ordinary file notifications need neither a repository signature scan
         // nor reads of unrelated binary assets. Directory/ambiguous events,
@@ -212,7 +213,7 @@ impl LiveWatcher {
                     index.remove_file(&relative)?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         let signature = file_signature(&index.root)?;
         let indexed = index
@@ -237,8 +238,8 @@ impl LiveWatcher {
             })
             .map(|(path, _)| Utf8PathBuf::from(path))
             .collect::<Vec<_>>();
-        // The scanner also lists small binary assets, but the index omits them.
-        // Do not mistake those existing assets for newly added source files on
+        // The scanner also lists small binary or minified files, but the index
+        // omits them. Do not mistake those existing files for newly added source files on
         // every event (which would repeatedly rebuild the entire repository).
         let mut source_changes = Vec::new();
         for path in changed {
@@ -247,7 +248,7 @@ impl LiveWatcher {
                     Err(error) if scanner::is_denied(&error) => continue,
                     result => result?,
                 };
-                if scanner::looks_binary(&bytes) {
+                if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
                     continue;
                 }
             }
@@ -256,6 +257,7 @@ impl LiveWatcher {
         let changed = source_changes;
         if removed.len() + changed.len() > 32 {
             *index = ProjectIndex::build(index.root.as_std_path())?;
+            return Ok(true);
         } else {
             for path in removed {
                 index.remove_file(&path)?;
@@ -264,7 +266,7 @@ impl LiveWatcher {
                 index.upsert_file(&path)?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
