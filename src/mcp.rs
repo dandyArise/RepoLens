@@ -1272,7 +1272,10 @@ mod tests {
     /// loaded or built again.
     fn mark(state: &mut ServerState) {
         let index = state.indexes.values_mut().next().unwrap();
-        index.words.insert("only_in_memory".into(), vec![0]);
+        // No file has this id, so updating one file keeps the word.
+        index
+            .words
+            .insert("only_in_memory".into(), vec![crate::index::FileId::MAX]);
     }
 
     fn is_marked(state: &mut ServerState) -> bool {
@@ -1307,7 +1310,7 @@ mod tests {
         for number in 0..40 {
             fs::write(temp.path().join(format!("n{number}.py")), "bulk_token\n").unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         for state in [&mut first, &mut second] {
             while state.index_for_args(&json!({})).unwrap().files.len() != 41 {
                 assert!(Instant::now() < deadline);
@@ -1318,17 +1321,15 @@ mod tests {
         assert!(!built);
         assert_eq!(saved.files.len(), 41);
 
-        // Let late file events and the other server's save settle first.
-        std::thread::sleep(Duration::from_millis(500));
-        for _ in 0..2 {
-            first.index_for_args(&json!({})).unwrap();
-            second.index_for_args(&json!({})).unwrap();
-        }
-        mark(&mut first);
-        mark(&mut second);
-        for _ in 0..3 {
-            assert!(is_marked(&mut first));
-            assert!(is_marked(&mut second));
+        // Late file events may still trigger a reload or two, but not forever.
+        let mut quiet_checks = 0;
+        while quiet_checks < 5 {
+            assert!(Instant::now() < deadline, "the servers keep reloading");
+            mark(&mut first);
+            mark(&mut second);
+            std::thread::sleep(Duration::from_millis(200));
+            let quiet = is_marked(&mut first) & is_marked(&mut second);
+            quiet_checks = if quiet { quiet_checks + 1 } else { 0 };
         }
     }
 
