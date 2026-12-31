@@ -1,4 +1,4 @@
-# Unreleased
+# RepoLens v0.1.28
 
 - **Vue, Svelte, Astro and HTML files have an outline.** It lists the component, its sections, the symbols of its scripts and the components used in its markup. `symbol` finds a component by its file name.
 - **Dependencies between components are visible.** `deps` and `rdeps` follow the imports of these files, script and style `src`, and components used without an import. TypeScript imports written `./x.js` find `x.ts`. Python absolute imports are also looked up from the folders above the file.
