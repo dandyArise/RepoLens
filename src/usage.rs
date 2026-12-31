@@ -605,6 +605,10 @@ pub fn utc_now() -> String {
     format_unix_utc(unix_now_i64())
 }
 
+pub fn format_unix_ms(milliseconds: u64) -> String {
+    format_unix_utc((milliseconds / 1_000) as i64)
+}
+
 pub fn format_unix_utc(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let seconds_of_day = seconds.rem_euclid(86_400);

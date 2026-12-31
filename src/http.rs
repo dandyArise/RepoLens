@@ -10,13 +10,13 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::EditOpArg;
 use crate::index::ProjectIndex;
-use crate::{deps, edit, read, search, snapshot, symbols, watcher};
+use crate::{deps, edit, freshness, read, search, snapshot, symbols, usage, watcher};
 
 #[derive(Clone)]
 struct AppState {
@@ -26,6 +26,7 @@ struct AppState {
 struct CachedIndex {
     index: Arc<ProjectIndex>,
     stamp: SnapshotStamp,
+    watcher: watcher::LiveWatcher,
 }
 
 type SnapshotStamp = [Option<(SystemTime, u64)>; 3];
@@ -50,24 +51,44 @@ impl AppState {
     fn new(root: &Path) -> Result<Self> {
         let index = Arc::new(snapshot::load_or_build(root)?);
         let stamp = snapshot_stamp(&index)?;
+        let watcher = watcher::LiveWatcher::new(&index.root);
         Ok(Self {
-            cache: Arc::new(Mutex::new(CachedIndex { index, stamp })),
+            cache: Arc::new(Mutex::new(CachedIndex {
+                index,
+                stamp,
+                watcher,
+            })),
         })
     }
 
-    fn current_index(&self) -> Result<Arc<ProjectIndex>> {
-        let mut cache = self
+    fn current_index(&self) -> Result<(Arc<ProjectIndex>, watcher::WatchState)> {
+        let mut guard = self
             .cache
             .lock()
             .map_err(|_| anyhow!("index cache lock poisoned"))?;
+        let cache = &mut *guard;
         let stamp = snapshot_stamp(&cache.index)?;
         if stamp != cache.stamp {
             let index = snapshot::load_or_build(cache.index.root.as_std_path())?;
             cache.index = Arc::new(index);
             // A save during loading must trigger another refresh on the next request.
             cache.stamp = stamp;
+            cache.watcher.request_reconcile();
         }
-        Ok(Arc::clone(&cache.index))
+        if let Some(index) = Arc::get_mut(&mut cache.index) {
+            cache.watcher.refresh(index)?;
+        } else if cache.watcher.take_pending() {
+            // Another request is reading the index: leave it that one.
+            let before = watcher::indexed_signature(&cache.index);
+            let fresh = snapshot::load_fresh(cache.index.root.as_std_path())
+                .inspect_err(|_| cache.watcher.request_reconcile())?;
+            cache.stamp = snapshot_stamp(&fresh)?;
+            if watcher::indexed_signature(&fresh) != before {
+                cache.watcher.state.record_difference(&before, &fresh);
+                cache.index = Arc::new(fresh);
+            }
+        }
+        Ok((Arc::clone(&cache.index), cache.watcher.state.clone()))
     }
 }
 
@@ -77,8 +98,9 @@ async fn refresh_index(
     next: Next,
 ) -> Response {
     match state.current_index() {
-        Ok(index) => {
+        Ok((index, changes)) => {
             request.extensions_mut().insert(index);
+            request.extensions_mut().insert(changes);
             next.run(request).await
         }
         Err(error) => ApiError(error).into_response(),
@@ -192,7 +214,8 @@ async fn status(Extension(index): Extension<Arc<ProjectIndex>>) -> Json<Value> {
         "symbol_names": index.symbols_by_name.len(),
         "deps_files": index.deps.len(),
         "deps_forward": index.deps_forward.len(),
-        "deps_reverse": index.deps_reverse.len()
+        "deps_reverse": index.deps_reverse.len(),
+        "indexed_at": index.indexed_at_ms().map(usage::format_unix_ms)
     }))
 }
 
@@ -210,7 +233,7 @@ async fn tree(
             .files
             .iter()
             .take(limit)
-            .map(|file| json!({"path": file.path, "lines": file.lines, "bytes": file.bytes, "hash": file.hash}))
+            .map(|file| json!({"path": file.path, "lines": file.lines, "bytes": file.bytes, "hash": file.hash, "indexed_at": usage::format_unix_ms(file.indexed_at_ms)}))
             .collect::<Vec<_>>()
     ))
 }
@@ -257,11 +280,9 @@ async fn read_route(
 async fn outline(
     Extension(index): Extension<Arc<ProjectIndex>>,
     Query(query): Query<PathQuery>,
-) -> Json<Value> {
-    Json(json!(symbols::outline(
-        &index,
-        &Utf8PathBuf::from(query.path)
-    )))
+) -> Result<Json<Value>, ApiError> {
+    let path = freshness::check_indexed(&index, Utf8Path::new(&query.path))?;
+    Ok(Json(json!(symbols::outline(&index, &path))))
 }
 
 async fn symbol(
@@ -278,25 +299,24 @@ async fn symbol(
 async fn deps_route(
     Extension(index): Extension<Arc<ProjectIndex>>,
     Query(query): Query<PathQuery>,
-) -> Json<Value> {
-    Json(json!(deps::deps_for_file(
-        &index,
-        &Utf8PathBuf::from(query.path)
-    )))
+) -> Result<Json<Value>, ApiError> {
+    let path = freshness::check_indexed(&index, Utf8Path::new(&query.path))?;
+    Ok(Json(json!(deps::deps_for_file(&index, &path))))
 }
 
 async fn rdeps(
     Extension(index): Extension<Arc<ProjectIndex>>,
     Query(query): Query<PathQuery>,
-) -> Json<Value> {
-    Json(json!(deps::reverse_deps_for_file(
-        &index,
-        &Utf8PathBuf::from(query.path)
-    )))
+) -> Result<Json<Value>, ApiError> {
+    let path = freshness::check_indexed(&index, Utf8Path::new(&query.path))?;
+    Ok(Json(json!(deps::reverse_deps_for_file(&index, &path))))
 }
 
-async fn changes(Extension(index): Extension<Arc<ProjectIndex>>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(watcher::read_state(&index.root)?)))
+async fn changes(
+    Extension(index): Extension<Arc<ProjectIndex>>,
+    Extension(live): Extension<watcher::WatchState>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(watcher::latest_state(&index.root, live)?)))
 }
 
 async fn edit_route(
@@ -417,14 +437,14 @@ mod tests {
         fs::write(temp.path().join("main.rs"), "fn old_name() {}\n").unwrap();
         snapshot::save(&ProjectIndex::build(temp.path()).unwrap()).unwrap();
         let state = AppState::new(temp.path()).unwrap();
-        let before = state.current_index().unwrap();
-        assert!(Arc::ptr_eq(&before, &state.current_index().unwrap()));
+        let before = state.current_index().unwrap().0;
+        assert!(Arc::ptr_eq(&before, &state.current_index().unwrap().0));
         fs::write(temp.path().join("second.rs"), "fn external_addition() {}\n").unwrap();
         snapshot::save(&ProjectIndex::build(temp.path()).unwrap()).unwrap();
-        let after = state.current_index().unwrap();
+        let after = state.current_index().unwrap().0;
         assert_eq!(after.files.len(), 2);
         assert!(!search::word_paths(&after, "external_addition", 20).is_empty());
-        assert!(Arc::ptr_eq(&after, &state.current_index().unwrap()));
+        assert!(Arc::ptr_eq(&after, &state.current_index().unwrap().0));
     }
 
     #[test]
@@ -439,12 +459,13 @@ mod tests {
             state
                 .current_index()
                 .unwrap()
+                .0
                 .files
                 .iter()
                 .any(|file| file.path == ".env")
         );
         fs::write(&config, "allow_sensitive = false\ninclude_hidden = true\n").unwrap();
-        let index = state.current_index().unwrap();
+        let index = state.current_index().unwrap().0;
         assert!(!index.files.iter().any(|file| file.path == ".env"));
         assert!(search::word_paths(&index, "SYNTHETIC_MARKER", 10).is_empty());
     }
@@ -455,7 +476,7 @@ mod tests {
         fs::write(temp.path().join("main.rs"), "fn before_edit() {}\n").unwrap();
         snapshot::save(&ProjectIndex::build(temp.path()).unwrap()).unwrap();
         let state = AppState::new(temp.path()).unwrap();
-        let before = state.current_index().unwrap();
+        let before = state.current_index().unwrap().0;
         let hash = before.files[0].hash.clone();
         let response = edit_route(
             Extension(before),
@@ -470,7 +491,7 @@ mod tests {
         )
         .await;
         assert!(response.is_ok());
-        let after = state.current_index().unwrap();
+        let after = state.current_index().unwrap().0;
         assert!(search::word_paths(&after, "before_edit", 20).is_empty());
         assert!(!search::word_paths(&after, "after_edit_with_longer_name", 20).is_empty());
         assert!(!crate::symbols::find(&after, "after_edit_with_longer_name", 20).is_empty());

@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::index::{INDEX_VERSION, ProjectIndex};
 use crate::pathing::canonical_utf8;
-use crate::{config::Config, security};
+use crate::{config::Config, security, watcher};
 
 #[derive(Debug, Serialize)]
 pub struct SnapshotInfo {
@@ -31,6 +31,25 @@ pub fn load_or_build(root: &Path) -> Result<ProjectIndex> {
         Some(index) => Ok(index),
         None => ProjectIndex::build(root.as_std_path()),
     }
+}
+
+/// Like `load_or_build`, but brings a saved index up to date with the disk, for
+/// one-shot commands that no watcher keeps informed.
+pub fn load_fresh(root: &Path) -> Result<ProjectIndex> {
+    let root = canonical_utf8(root)?;
+    let Some(mut index) = load(&root)? else {
+        return ProjectIndex::build(root.as_std_path());
+    };
+    match watcher::reconcile(&mut index, &Default::default()) {
+        Ok(watcher::Reconciled::Unchanged) => {}
+        // The saved index only saves time: a read-only project still works.
+        Ok(_) => {
+            let binary = bincode::serde::encode_to_vec(&index, bincode::config::standard())?;
+            let _ = save_binary(&root, &binary);
+        }
+        Err(error) => eprintln!("repolens: index not fully up to date: {error:#}"),
+    }
+    Ok(index)
 }
 
 /// The saved index, unless it is missing, outdated or not allowed any more.
@@ -208,6 +227,29 @@ pub fn print_info(index: &ProjectIndex) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_shot_commands_see_the_files_of_the_moment() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        std::fs::write(path("kept.rs"), "fn kept() {}\n").unwrap();
+        std::fs::write(path("gone.rs"), "fn gone() {}\n").unwrap();
+        super::save(&crate::index::ProjectIndex::build(temp.path()).unwrap()).unwrap();
+        std::fs::remove_file(path("gone.rs")).unwrap();
+        std::fs::write(path("kept.rs"), "fn kept_and_longer() {}\n").unwrap();
+        std::fs::write(path("new.rs"), "fn new() {}\n").unwrap();
+        // The second load reads what the first one saved.
+        for index in [
+            super::load_fresh(temp.path()),
+            super::load_or_build(temp.path()),
+        ] {
+            let index = index.unwrap();
+            let names = index.symbols.iter().map(|s| s.name.as_str());
+            let mut names = names.collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["kept_and_longer", "new"]);
+        }
+    }
+
     #[test]
     fn config_filter_changes_rebuild_binary_and_json_snapshots() {
         for binary in [true, false] {

@@ -1,3 +1,15 @@
+# Unreleased
+
+- **Vue, Svelte, Astro and HTML files have an outline.** It lists the component, its sections, the symbols of its scripts and the components used in its markup. `symbol` finds a component by its file name.
+- **Dependencies between components are visible.** `deps` and `rdeps` follow the imports of these files, script and style `src`, and components used without an import. TypeScript imports written `./x.js` find `x.ts`. Python absolute imports are also looked up from the folders above the file.
+- **Search helps when nothing matches.** Files named after the query are listed, then approximate results, marked as such.
+- **Index freshness is visible.** `status` and `tree` give indexing times, `status --file` (MCP: `path`) explains one file, and `repolens_changes` now lists the changes seen by the MCP server.
+- **Command-line queries no longer use an outdated saved index.** They take in changed files first.
+- `outline`, `deps` and `rdeps` return an error with the reason for a file that is not indexed, instead of an empty list.
+- Exported constants appear in TypeScript and JavaScript outlines, and `const a = 1, b = 2` lists both names.
+
+Indexes are rebuilt automatically on first use.
+
 # RepoLens v0.1.27
 
 The MCP server uses about a third of the memory. Private memory of one server after loading a project (Windows, peak while loading in brackets):

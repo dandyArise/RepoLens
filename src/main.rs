@@ -4,6 +4,8 @@ mod config;
 mod deps;
 mod doctor;
 mod edit;
+mod embedded;
+mod freshness;
 mod http;
 mod index;
 mod init;
@@ -51,14 +53,17 @@ fn main() -> Result<()> {
             println!("indexed {} files", index.files.len());
         }
         Command::Tree { root } => {
-            let index = snapshot::load_or_build(&root)?;
+            let index = snapshot::load_fresh(&root)?;
             let output = index
                 .files
                 .iter()
                 .map(|file| {
                     format!(
-                        "{}\t{} lines\t{} bytes\n",
-                        file.path, file.lines, file.bytes
+                        "{}\t{} lines\t{} bytes\tindexed {}\n",
+                        file.path,
+                        file.lines,
+                        file.bytes,
+                        usage::format_unix_ms(file.indexed_at_ms)
                     )
                 })
                 .collect();
@@ -70,8 +75,13 @@ fn main() -> Result<()> {
                 output,
             );
         }
-        Command::Status { root } => {
-            let index = snapshot::load_or_build(&root)?;
+        Command::Status { root, file } => {
+            let mut index = snapshot::load_fresh(&root)?;
+            if let Some(path) = file {
+                let status = freshness::file_status(&mut index, &path)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                return Ok(());
+            }
             println!("root: {}", index.root);
             println!("files: {}", index.files.len());
             println!("words: {}", index.words.len());
@@ -79,6 +89,9 @@ fn main() -> Result<()> {
             println!("symbols: {}", index.symbols.len());
             println!("symbol names: {}", index.symbols_by_name.len());
             println!("deps files: {}", index.deps.len());
+            if let Some(at) = index.indexed_at_ms() {
+                println!("last indexed: {}", usage::format_unix_ms(at));
+            }
         }
         Command::Snapshot { root } => {
             let index = snapshot::load_or_build(&root)?;
@@ -91,12 +104,17 @@ fn main() -> Result<()> {
             glob,
             raw,
         } => {
-            let index = snapshot::load_or_build(&root)?;
+            let index = snapshot::load_fresh(&root)?;
             let options = search::SearchOptions {
                 glob: glob.clone(),
                 raw,
             };
-            let output = search::render_search(&index, &query, limit, &options)?;
+            let (output, approximate) = search::render_search(&index, &query, limit, &options)?;
+            if approximate {
+                eprintln!(
+                    "repolens: no exact match for {query:?}; showing where all its words appear"
+                );
+            }
             let baseline = Baseline::Grep {
                 query: &query,
                 glob: glob.as_deref(),
@@ -105,7 +123,7 @@ fn main() -> Result<()> {
             emit(&index, "search", baseline, CallDetails::default(), output);
         }
         Command::Word { word, root, limit } => {
-            let index = snapshot::load_or_build(&root)?;
+            let index = snapshot::load_fresh(&root)?;
             let output = search::render_word(&index, &word, limit);
             let baseline = Baseline::Grep {
                 query: &word,
@@ -175,7 +193,8 @@ fn main() -> Result<()> {
             http::serve(&root, &host, port)?;
         }
         Command::Outline { path, root, all } => {
-            let index = snapshot::load_or_build(&root)?;
+            let mut index = snapshot::load_fresh(&root)?;
+            let path = freshness::require_indexed(&mut index, &path)?;
             let output = symbols::render_outline(&index, &path, all);
             let details = CallDetails {
                 file: Some(&path),
@@ -190,7 +209,7 @@ fn main() -> Result<()> {
             );
         }
         Command::Symbol { name, root, limit } => {
-            let index = snapshot::load_or_build(&root)?;
+            let index = snapshot::load_fresh(&root)?;
             let output = symbols::render_symbols(&index, &name, limit);
             let baseline = Baseline::Grep {
                 query: &name,
@@ -200,7 +219,8 @@ fn main() -> Result<()> {
             emit(&index, "symbol", baseline, CallDetails::default(), output);
         }
         Command::Deps { path, root } => {
-            let index = snapshot::load_or_build(&root)?;
+            let mut index = snapshot::load_fresh(&root)?;
+            let path = freshness::require_indexed(&mut index, &path)?;
             let output = deps::render_deps(&index, &path);
             let details = CallDetails {
                 file: Some(&path),
@@ -209,7 +229,8 @@ fn main() -> Result<()> {
             emit(&index, "deps", Baseline::FullFile(&path), details, output);
         }
         Command::Rdeps { path, root } => {
-            let index = snapshot::load_or_build(&root)?;
+            let mut index = snapshot::load_fresh(&root)?;
+            let path = freshness::require_indexed(&mut index, &path)?;
             let output = deps::render_reverse_deps(&index, &path);
             let details = CallDetails {
                 file: Some(&path),

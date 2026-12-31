@@ -317,6 +317,8 @@ fn aggressive_with_symbols(content: &str, symbols: &[Symbol]) -> Vec<ReadLine> {
                 | SymbolKind::Type
                 | SymbolKind::Const
                 | SymbolKind::Module
+                | SymbolKind::Section
+                | SymbolKind::Element
         ) {
             selected.push(symbol.line);
         }
@@ -375,6 +377,9 @@ fn line_based(content: &str, level: ReadLevel) -> Vec<ReadLine> {
 }
 
 fn parser_name(path: &camino::Utf8Path) -> Option<String> {
+    if crate::embedded::host(path).is_some() {
+        return Some("embedded-sections".to_string());
+    }
     match path.extension()? {
         "rs" => Some("tree-sitter-rust".to_string()),
         "ts" | "mts" | "cts" => Some("tree-sitter-typescript".to_string()),

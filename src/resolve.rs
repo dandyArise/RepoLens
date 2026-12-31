@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use crate::deps::{
     FileDeps, ImportKind, is_relative_specifier, normalize_relative_path, ts_js_candidates,
+    without_query,
 };
+use crate::embedded;
 use crate::index::{FileEntry, FileId};
 
 type ByPath = BTreeMap<Utf8PathBuf, FileId>;
@@ -61,15 +63,14 @@ pub fn resolve_ts_aliases(deps: &mut [FileDeps], files: &[FileEntry], root: &Utf
             Some("js" | "jsx" | "mjs" | "cjs")
         );
         for import in &mut file_deps.imports {
-            if !matches!(
-                import.kind,
-                ImportKind::EsImport | ImportKind::CommonJsRequire
-            ) || is_relative_specifier(&import.module)
+            if !import.kind.is_module_specifier()
+                || is_relative_specifier(&import.module)
+                || (import.kind == ImportKind::MarkupSource && import.module.starts_with('/'))
             {
                 continue;
             }
             let hit = config.and_then(|config| {
-                alias_targets(config, &import.module)
+                alias_targets(config, without_query(&import.module))
                     .iter()
                     .filter_map(|target| normalize_relative_path(target))
                     .flat_map(|target| ts_js_candidates(&target, prefer_javascript))
@@ -220,6 +221,29 @@ fn strip_jsonc(text: &str) -> String {
         }
     }
     out
+}
+
+// ---- Components used without an import ----
+
+/// Resolves a component registered globally or by the framework to the file of
+/// that name, when the repository has only one.
+pub fn resolve_component_uses(deps: &mut [FileDeps], files: &[FileEntry]) {
+    let mut components: BTreeMap<String, Option<&FileEntry>> = BTreeMap::new();
+    for file in files {
+        if let Some(name) = embedded::component_name(&file.path) {
+            components
+                .entry(name)
+                .and_modify(|known| *known = None)
+                .or_insert(Some(file));
+        }
+    }
+    for import in deps.iter_mut().flat_map(|file| &mut file.imports) {
+        if import.kind == ImportKind::ComponentUse {
+            let hit = components.get(&import.module).copied().flatten();
+            import.resolved_file_id = hit.map(|file| file.id);
+            import.resolved_path = hit.map(|file| file.path.clone());
+        }
+    }
 }
 
 // ---- Rust modules ----

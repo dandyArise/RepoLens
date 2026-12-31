@@ -41,9 +41,47 @@ pub struct WatchState {
 pub struct ChangeRecord {
     pub path: String,
     pub kind: String,
+    #[serde(default)]
+    pub at_ms: u64,
 }
 
-type FileSignature = BTreeMap<String, (u64, u64)>;
+/// Most changes kept in memory by a server.
+const MAX_CHANGES: usize = 200;
+
+impl WatchState {
+    /// Adds changes, latest first, with one entry per file.
+    pub fn record(&mut self, mut changes: Vec<ChangeRecord>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.sequence += 1;
+        self.updated_at_ms = now_ms();
+        let paths = changes
+            .iter()
+            .map(|change| change.path.clone())
+            .collect::<BTreeSet<_>>();
+        self.changes.retain(|change| !paths.contains(&change.path));
+        changes.append(&mut self.changes);
+        changes.truncate(MAX_CHANGES);
+        self.changes = changes;
+    }
+
+    /// Adds what differs between two states of the index.
+    pub fn record_difference(&mut self, before: &FileSignature, index: &ProjectIndex) {
+        self.record(diff_signatures(before, &indexed_signature(index)));
+    }
+}
+
+/// Size and time of every indexed file.
+pub fn indexed_signature(index: &ProjectIndex) -> FileSignature {
+    index
+        .files
+        .iter()
+        .map(|file| (file.path.to_string(), (file.bytes, file.mtime_ms)))
+        .collect()
+}
+
+pub type FileSignature = BTreeMap<String, (u64, u64)>;
 
 #[derive(Default)]
 struct PendingChanges {
@@ -56,6 +94,8 @@ struct PendingChanges {
 /// One bounded event accumulator per cached MCP workspace. Index mutation stays
 /// on the request thread; callbacks never touch snapshots or write to stdout.
 pub struct LiveWatcher {
+    /// What this server has seen change in the index.
+    pub state: WatchState,
     _watcher: Option<RecommendedWatcher>,
     pending: Arc<Mutex<PendingChanges>>,
     last_check: std::time::Instant,
@@ -131,6 +171,7 @@ impl LiveWatcher {
             .collect::<Vec<_>>();
         let rule_stamps = Self::rule_stamps(&rule_paths);
         Self {
+            state: WatchState::default(),
             _watcher: watcher,
             pending,
             last_check: std::time::Instant::now(),
@@ -149,6 +190,33 @@ impl LiveWatcher {
                     .and_then(|m| m.modified().ok().map(|time| (time, m.len())))
             })
             .collect()
+    }
+
+    pub fn mode(&self) -> &'static str {
+        if self._watcher.is_some() {
+            "events"
+        } else {
+            "polling"
+        }
+    }
+
+    /// Forgets the pending changes, for a caller about to read everything
+    /// again. Returns whether there were any.
+    pub fn take_pending(&self) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let any = pending.reconcile || pending.rebuild || !pending.paths.is_empty();
+        pending.reconcile = false;
+        pending.rebuild = false;
+        pending.paths.clear();
+        any
+    }
+
+    /// Compares the whole index with the disk at the next refresh.
+    pub fn request_reconcile(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconcile = true;
     }
 
     /// Applies pending changes. Returns whether the whole index was rebuilt.
@@ -174,7 +242,9 @@ impl LiveWatcher {
             return Ok(false);
         }
         self.last_check = std::time::Instant::now();
+        let before = indexed_signature(index);
         let result = self.apply(index, &changes);
+        self.state.record_difference(&before, index);
         if result.is_err() {
             // Never lose a failed batch (e.g. an editor temporarily locks a file).
             self.pending
@@ -215,59 +285,75 @@ impl LiveWatcher {
             }
             return Ok(false);
         }
-        let signature = file_signature(&index.root)?;
-        let indexed = index
-            .files
-            .iter()
-            .map(|f| (f.path.as_str(), (f.bytes, f.mtime_ms)))
-            .collect::<BTreeMap<_, _>>();
-        let removed = index
-            .files
-            .iter()
-            .filter(|file| !signature.contains_key(file.path.as_str()))
-            .map(|file| file.path.clone())
-            .collect::<Vec<_>>();
-        let changed = signature
-            .iter()
-            .filter(|(path, signature)| {
-                let relative = Utf8PathBuf::from(path.as_str());
-                changes
-                    .paths
-                    .contains(index.root.join(&relative).as_std_path())
-                    || indexed.get(path.as_str()) != Some(*signature)
-            })
-            .map(|(path, _)| Utf8PathBuf::from(path))
-            .collect::<Vec<_>>();
-        // The scanner also lists small binary or minified files, but the index
-        // omits them. Do not mistake those existing files for newly added source files on
-        // every event (which would repeatedly rebuild the entire repository).
-        let mut source_changes = Vec::new();
-        for path in changed {
-            if !indexed.contains_key(path.as_str()) {
-                let bytes = match fs::read(index.root.join(&path)) {
-                    Err(error) if scanner::is_denied(&error) => continue,
-                    result => result?,
-                };
-                if scanner::looks_binary(&bytes) || scanner::looks_minified(&bytes) {
-                    continue;
-                }
-            }
-            source_changes.push(path);
-        }
-        let changed = source_changes;
-        if removed.len() + changed.len() > 32 {
-            *index = ProjectIndex::build(index.root.as_std_path())?;
-            return Ok(true);
-        } else {
-            for path in removed {
-                index.remove_file(&path)?;
-            }
-            for path in changed {
-                index.upsert_file(&path)?;
-            }
-        }
-        Ok(false)
+        Ok(reconcile(index, &changes.paths)? == Reconciled::Rebuilt)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciled {
+    Unchanged,
+    Updated,
+    Rebuilt,
+}
+
+/// Compares every file with the index and takes in the differences, as well as
+/// the `touched` files.
+pub fn reconcile(
+    index: &mut ProjectIndex,
+    touched: &BTreeSet<std::path::PathBuf>,
+) -> Result<Reconciled> {
+    let signature = file_signature(&index.root)?;
+    let indexed = index
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.bytes, f.mtime_ms)))
+        .collect::<BTreeMap<_, _>>();
+    let removed = index
+        .files
+        .iter()
+        .filter(|file| !signature.contains_key(file.path.as_str()))
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    let changed = signature
+        .iter()
+        .filter(|(path, signature)| {
+            let relative = Utf8PathBuf::from(path.as_str());
+            touched.contains(index.root.join(&relative).as_std_path())
+                || indexed.get(path.as_str()) != Some(*signature)
+        })
+        .map(|(path, _)| Utf8PathBuf::from(path))
+        .collect::<Vec<_>>();
+    // The scanner also lists small binary or minified files, but the index
+    // omits them. Do not mistake those existing files for newly added source files on
+    // every event (which would repeatedly rebuild the entire repository).
+    let mut source_changes = Vec::new();
+    for path in changed {
+        if !indexed.contains_key(path.as_str()) {
+            let source = scanner::has_source_content(index.root.join(&path).as_std_path());
+            match source {
+                Err(error) if scanner::is_denied(&error) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(false) => continue,
+                Ok(true) => {}
+            }
+        }
+        source_changes.push(path);
+    }
+    let changed = source_changes;
+    if removed.is_empty() && changed.is_empty() {
+        return Ok(Reconciled::Unchanged);
+    }
+    if removed.len() + changed.len() > 32 {
+        *index = ProjectIndex::build(index.root.as_std_path())?;
+        return Ok(Reconciled::Rebuilt);
+    }
+    for path in removed {
+        index.remove_file(&path)?;
+    }
+    for path in changed {
+        index.upsert_file(&path)?;
+    }
+    Ok(Reconciled::Updated)
 }
 
 pub fn watch(root: &Path, poll: bool, interval_ms: u64) -> Result<()> {
@@ -422,6 +508,16 @@ pub fn read_state(root: &Utf8Path) -> Result<WatchState> {
     }
 }
 
+/// The more recent of what a server saw and what `repolens watch` recorded.
+pub fn latest_state(root: &Utf8Path, live: WatchState) -> Result<WatchState> {
+    let saved = read_state(root)?;
+    Ok(if saved.updated_at_ms > live.updated_at_ms {
+        saved
+    } else {
+        live
+    })
+}
+
 fn record_event(root: &Utf8Path, event: &Event) -> Result<WatchState> {
     let mut state = read_state(root)?;
     state.sequence += 1;
@@ -433,6 +529,7 @@ fn record_event(root: &Utf8Path, event: &Event) -> Result<WatchState> {
         .map(|path| ChangeRecord {
             path: display_relative(root, path),
             kind: format!("{:?}", event.kind),
+            at_ms: now_ms(),
         })
         .collect();
     write_state(root, &state)?;
@@ -498,10 +595,11 @@ fn diff_signatures(previous: &FileSignature, current: &FileSignature) -> Vec<Cha
         .collect()
 }
 
-fn change(path: &str, kind: &str) -> ChangeRecord {
+pub fn change(path: &str, kind: &str) -> ChangeRecord {
     ChangeRecord {
         path: path.to_string(),
         kind: kind.to_string(),
+        at_ms: now_ms(),
     }
 }
 
@@ -752,6 +850,7 @@ mod tests {
             &[super::ChangeRecord {
                 path: "main.rs".to_string(),
                 kind: "modify".to_string(),
+                at_ms: 0,
             }],
         )
         .unwrap();
@@ -832,6 +931,7 @@ mod tests {
             &[super::ChangeRecord {
                 path: "added.rs".to_string(),
                 kind: "create".to_string(),
+                at_ms: 0,
             }],
         )
         .unwrap();
@@ -844,6 +944,7 @@ mod tests {
             &[super::ChangeRecord {
                 path: "added.rs".to_string(),
                 kind: "remove".to_string(),
+                at_ms: 0,
             }],
         )
         .unwrap();

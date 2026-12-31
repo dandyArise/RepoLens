@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::deps::{self, FileDeps};
+use crate::embedded;
 use crate::pathing::canonical_utf8;
 use crate::resolve;
 use crate::scanner;
@@ -30,7 +31,7 @@ pub fn same_path(a: &Utf8Path, b: &Utf8Path) -> bool {
 }
 
 // Increment when persisted indexing semantics change, even if the layout does not.
-pub const INDEX_VERSION: u32 = 11;
+pub const INDEX_VERSION: u32 = 12;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectIndex {
@@ -61,6 +62,9 @@ pub struct FileEntry {
     pub line_offsets: Vec<u64>,
     pub mtime_ms: u64,
     pub hash: String,
+    /// When this content was read into the index.
+    #[serde(default)]
+    pub indexed_at_ms: u64,
 }
 
 struct IndexedFile {
@@ -107,6 +111,7 @@ impl ProjectIndex {
         deps::resolve_python_imports(&mut deps_list, &files);
         resolve::resolve_ts_aliases(&mut deps_list, &files, &root);
         resolve::resolve_rust_imports(&mut deps_list, &files, &root);
+        resolve::resolve_component_uses(&mut deps_list, &files);
         let (deps_forward, deps_reverse) = deps::build_graph(&deps_list);
         let symbols_by_name = index_symbols_by_name(&symbol_list);
         Ok(Self {
@@ -122,6 +127,11 @@ impl ProjectIndex {
             deps_forward,
             deps_reverse,
         })
+    }
+
+    /// When the index last took in a file.
+    pub fn indexed_at_ms(&self) -> Option<u64> {
+        self.files.iter().map(|file| file.indexed_at_ms).max()
     }
 
     pub fn file_by_id(&self, id: FileId) -> Option<&FileEntry> {
@@ -189,6 +199,7 @@ impl ProjectIndex {
             line_offsets: line_offsets(&text),
             mtime_ms: mtime_ms(&metadata),
             hash: blake3::hash(&bytes).to_hex().to_string(),
+            indexed_at_ms: now_ms(),
         };
 
         remove_file_id(&mut self.words, id);
@@ -244,6 +255,7 @@ impl ProjectIndex {
         deps::resolve_python_imports(&mut self.deps, &self.files);
         resolve::resolve_ts_aliases(&mut self.deps, &self.files, &self.root);
         resolve::resolve_rust_imports(&mut self.deps, &self.files, &self.root);
+        resolve::resolve_component_uses(&mut self.deps, &self.files);
         let (deps_forward, deps_reverse) = deps::build_graph(&self.deps);
         self.deps_forward = deps_forward;
         self.deps_reverse = deps_reverse;
@@ -252,6 +264,9 @@ impl ProjectIndex {
 }
 
 fn extract_symbols(id: FileId, path: &Utf8PathBuf, text: &str) -> Result<Vec<Symbol>> {
+    if let Some(host) = embedded::host(path) {
+        return embedded::extract_symbols(id, path, text, host);
+    }
     match path.extension() {
         Some("rs") => symbols::extract_rust_symbols(id, path, text),
         Some("js") | Some("mjs") | Some("cjs") => {
@@ -315,6 +330,7 @@ fn index_source_file(root: &Utf8PathBuf, id: FileId, path: &Path) -> Result<Opti
             line_offsets: line_offsets(&text),
             mtime_ms: mtime_ms(&metadata),
             hash: blake3::hash(&bytes).to_hex().to_string(),
+            indexed_at_ms: now_ms(),
         },
         words: search::extract_words(&text),
         trigrams: search::extract_trigrams(&text),
@@ -324,6 +340,9 @@ fn index_source_file(root: &Utf8PathBuf, id: FileId, path: &Path) -> Result<Opti
 }
 
 fn extract_deps(id: FileId, path: &Utf8PathBuf, text: &str) -> Result<Option<FileDeps>> {
+    if let Some(host) = embedded::host(path) {
+        return embedded::extract_deps(id, path, text, host).map(Some);
+    }
     match path.extension() {
         Some("rs") => deps::extract_rust_deps(id, path, text).map(Some),
         Some("js") | Some("mjs") | Some("cjs") | Some("ts") | Some("mts") | Some("cts")
@@ -357,6 +376,9 @@ fn push_unique(ids: &mut Vec<FileId>, id: FileId) {
 fn index_symbols_by_name(symbols: &[Symbol]) -> BTreeMap<String, Vec<SymbolId>> {
     let mut index: BTreeMap<String, Vec<SymbolId>> = BTreeMap::new();
     for (id, symbol) in symbols.iter().enumerate() {
+        if !symbol.kind.is_definition() {
+            continue;
+        }
         index
             .entry(symbol.name.to_ascii_lowercase())
             .or_default()
@@ -372,7 +394,13 @@ fn flatten(index: BTreeMap<String, BTreeSet<FileId>>) -> BTreeMap<String, Vec<Fi
         .collect()
 }
 
-fn mtime_ms(metadata: &fs::Metadata) -> u64 {
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+pub fn mtime_ms(metadata: &fs::Metadata) -> u64 {
     metadata
         .modified()
         .ok()
@@ -393,6 +421,50 @@ fn line_offsets(text: &str) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn components_of_every_framework_are_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "web/App.vue",
+                "<script setup lang=\"ts\">\nimport Tree from './ui/Tree.vue'\nimport { a } from './types'\n</script>\n<template><Tree/><side-bar/><Twin/></template>\n",
+            ),
+            ("web/ui/Tree.vue", "<script src=\"./tree.ts\"></script>\n"),
+            ("web/ui/tree.ts", "export const a = 1\n"),
+            ("web/ui/SideBar.vue", "<template/>\n"),
+            ("web/one/Twin.vue", "<template/>\n"),
+            ("web/two/Twin.vue", "<template/>\n"),
+            ("web/types.ts", "export const a = 1\n"),
+            (
+                "web/View.tsx",
+                "import { a } from './types.js'\nimport Panel from './Panel'\n",
+            ),
+            ("web/Panel.svelte", "<p/>\n"),
+            (
+                "web/index.html",
+                "<script type=\"module\" src=\"/View.tsx\"></script>\n",
+            ),
+            ("backend/api/__init__.py", ""),
+            ("backend/api/app.py", "from core.errors import Failure\n"),
+            ("backend/core/errors.py", "class Failure: pass\n"),
+        ];
+        write_project(temp.path(), &files);
+        let index = ProjectIndex::build(temp.path()).unwrap();
+        for (path, expected) in [
+            ("web/ui/Tree.vue", vec!["web/App.vue"]),
+            ("web/ui/tree.ts", vec!["web/ui/Tree.vue"]),
+            ("web/ui/SideBar.vue", vec!["web/App.vue"]),
+            // Two files of that name: no guess.
+            ("web/one/Twin.vue", vec![]),
+            ("web/types.ts", vec!["web/App.vue", "web/View.tsx"]),
+            ("web/Panel.svelte", vec!["web/View.tsx"]),
+            ("web/View.tsx", vec!["web/index.html"]),
+            ("backend/core/errors.py", vec!["backend/api/app.py"]),
+        ] {
+            assert_eq!(importers_of(&index, path), expected, "{path}");
+        }
+    }
+
     #[test]
     fn explicit_file_analysis_rejects_sensitive_and_outside_paths() {
         let temp = tempfile::tempdir().unwrap();

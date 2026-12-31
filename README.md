@@ -33,7 +33,7 @@ RepoLens scans a repository, builds compact local indexes, and exposes code navi
 - ✍️ Safe edit tool with hash guard, atomic write, and immediate reindex.
 - 👀 Watch mode with incremental updates and change tracking.
 - Isolated MCP file events update only the affected files, checking eligibility through a pruned traversal with the same ignore and security rules as a full scan. Startup, polling, directory events and ignore-rule changes retain full reconciliation.
-- MCP workspaces automatically watch source changes: queued edits are applied before the next tool call, including creation, deletion, renames and ignore-rule changes. Startup reconciles files changed while the server was stopped. Unchanged requests reuse the in-memory index; MCP updates do not rewrite snapshots. Watchers are released when a workspace leaves the cache. If native watching fails, MCP falls back to a scan on requests at most every two seconds. Inherited ignore-file changes are checked every two seconds on requests. Filesystem notifications are asynchronous: a request issued immediately after a write may precede its notification; subsequent calls apply the queued change without a manual `index` command.
+- MCP workspaces automatically watch source changes: queued edits are applied before the next tool call, including creation, deletion, renames and ignore-rule changes. Startup reconciles files changed while the server was stopped. Unchanged requests reuse the in-memory index; MCP updates do not rewrite snapshots. Watchers are released when a workspace leaves the cache. If native watching fails, MCP falls back to a scan on requests at most every two seconds. Inherited ignore-file changes are checked every two seconds on requests. Filesystem notifications are asynchronous: a search issued immediately after a write may precede its notification; subsequent calls apply the queued change without a manual `index` command. Tools that name one file (`outline`, `deps`, `rdeps`, `status` with `path`) check that file on disk first and are always current.
 - 🧰 Auto-config for Codex, Claude Desktop, and Cursor: one global MCP entry serves every project.
 - 📊 `gain` estimates savings for every tool (read, search, outline, symbol, ...), per project or across all of them.
 - 🧹 `doctor` lists, and with `--fix` removes, indexes and MCP entries of deleted or long-unused projects.
@@ -328,7 +328,7 @@ folder: the server indexes that project on demand. Restart the client only if
 the tools are absent.
 
 Prefer:
-- `repolens_status` to verify the attached repository root.
+- `repolens_status` to verify the attached repository root, or with `path` to know whether and when one file was indexed.
 - `repolens_search` for text/code search.
 - `repolens_word` for identifier-like word lookup.
 - `repolens_symbol` for function/class/component/config symbol lookup.
@@ -427,10 +427,11 @@ repolens index .
 
 ### `status`
 
-Prints index counts.
+Prints index counts and the time of the last update. `--file` reports one file instead: when it was indexed, when it was modified, or why it is left out (ignored, hidden, sensitive, too large, binary, ...).
 
 ```powershell
 repolens status .
+repolens status . --file src/App.vue
 ```
 
 Example:
@@ -443,11 +444,14 @@ trigrams: 8889
 symbols: 136
 symbol names: 120
 deps files: 14
+last indexed: 2026-12-31T20:04:02Z
 ```
+
+One-shot commands (`status`, `tree`, `search`, `word`, `outline`, `symbol`, `deps`, `rdeps`) first bring a saved index up to date with the disk.
 
 ### `tree`
 
-Lists indexed files with line and byte counts.
+Lists indexed files with line and byte counts and the time each one was indexed.
 
 ```powershell
 repolens tree .
@@ -461,6 +465,8 @@ Searches indexed content.
 repolens search "handleAuth" .
 repolens search "ProjectIndex" . --limit 10
 ```
+
+Files whose name contains the query, but not their content, come first as `(file name)`. When nothing contains the query, the places holding all of its words (`readDir` finds `read_directory`), else a few lines with its rarest word, are listed as approximate: a note on stderr says so, and MCP and HTTP hits carry `"matched": "approximate"`. `--raw` keeps exact matches only. Search does not translate: an English query does not find a French label.
 
 ### `word`
 
@@ -532,6 +538,7 @@ Supported symbol languages:
 - TypeScript
 - JavaScript
 - TSX/JSX
+- Vue, Svelte, Astro and HTML: the component itself, its sections (script, template, style), the symbols of its scripts at their real lines, and the components and `id`s used in the markup
 - Python
 - Go
 - PHP
@@ -563,9 +570,10 @@ repolens rdeps src/utils.ts .
 
 Resolved to files of the project, hence visible in `rdeps`:
 
-- TypeScript and JavaScript: relative imports, and the `paths` / `baseUrl` aliases of the nearest `tsconfig.json` or `jsconfig.json` (relative `extends` included).
+- TypeScript and JavaScript: relative imports, and the `paths` / `baseUrl` aliases of the nearest `tsconfig.json` or `jsconfig.json` (relative `extends` included). `./x.js` also finds `x.ts`, and an import without extension also finds a component file.
 - Rust: `mod x;`, `use` and inline `crate::` / `super::` paths, and library crates of the same repository. Paths written inside macro calls and `#[path]` modules are not followed.
-- Python: absolute and relative imports.
+- Vue, Svelte, Astro and HTML: imports of their scripts, `src` of scripts and styles, and components used in markup without an import when a single file of the project has that name.
+- Python: absolute and relative imports. Absolute ones are looked up from the folders above the file, so a package in `backend/` is found.
 
 Currently extracts:
 
@@ -791,6 +799,8 @@ Routes:
 - `GET /changes`
 - `POST /edit`
 
+`/outline`, `/deps` and `/rdeps` answer 400 with the reason when the file is not indexed.
+
 ### `snapshot`
 
 Prints `.repolens/index.json` metadata.
@@ -809,6 +819,8 @@ repolens watch . --poll --interval-ms 1000
 repolens changes .
 repolens hot . --limit 10
 ```
+
+The MCP and HTTP servers also record the changes they see while running, latest first, and return whichever record is more recent.
 
 `changes` returns the latest watcher sequence and changed paths. `hot` prints only the most recent changed paths.
 

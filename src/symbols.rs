@@ -34,6 +34,19 @@ pub enum SymbolKind {
     Module,
     Variable,
     Key,
+    /// A component defined by a whole file, such as a `.vue` file.
+    Component,
+    /// A part of a file written in its own language: script, template, style.
+    Section,
+    /// A component or an identified element used in markup.
+    Element,
+}
+
+impl SymbolKind {
+    /// Sections and elements belong to the outline of their file only.
+    pub fn is_definition(&self) -> bool {
+        !matches!(self, Self::Section | Self::Element)
+    }
 }
 
 pub fn extract_rust_symbols(
@@ -279,9 +292,38 @@ fn extract_ts_like_symbols(
     Ok(symbols)
 }
 
-/// Nested variables (locals inside functions or methods) are noise in an outline.
-pub fn is_local_variable(symbol: &Symbol) -> bool {
-    symbol.kind == SymbolKind::Variable && symbol.column > 1
+/// The outline shown by default: nested variables (locals inside functions or
+/// methods) are noise. They are recognized by their indentation, compared with
+/// the least indented symbol of the section when a file has sections.
+pub fn visible_outline(index: &ProjectIndex, path: &Utf8PathBuf, all: bool) -> Vec<Symbol> {
+    let mut symbols = outline(index, path);
+    if all {
+        return symbols;
+    }
+    let sections = symbols
+        .iter()
+        .filter(|section| section.kind == SymbolKind::Section)
+        .map(|section| {
+            let lines = section.line..=section.end_line;
+            let top_level = symbols
+                .iter()
+                .filter(|symbol| symbol.kind.is_definition() && lines.contains(&symbol.line))
+                .filter(|symbol| symbol.kind != SymbolKind::Component)
+                .map(|symbol| symbol.column)
+                .min()
+                .unwrap_or(1);
+            (lines, top_level)
+        })
+        .collect::<Vec<_>>();
+    symbols.retain(|symbol| {
+        symbol.kind != SymbolKind::Variable
+            || symbol.column
+                <= sections
+                    .iter()
+                    .find(|(lines, _)| lines.contains(&symbol.line))
+                    .map_or(1, |(_, top_level)| *top_level)
+    });
+    symbols
 }
 
 fn symbol_line(symbol: &Symbol) -> String {
@@ -293,9 +335,8 @@ fn symbol_line(symbol: &Symbol) -> String {
 
 /// The text printed by `repolens outline`.
 pub fn render_outline(index: &ProjectIndex, path: &Utf8PathBuf, all: bool) -> String {
-    outline(index, path)
+    visible_outline(index, path, all)
         .iter()
-        .filter(|symbol| all || !is_local_variable(symbol))
         .map(symbol_line)
         .collect()
 }
@@ -328,6 +369,7 @@ pub fn find(index: &ProjectIndex, name: &str, limit: usize) -> Vec<Symbol> {
     index
         .symbols
         .iter()
+        .filter(|symbol| symbol.kind.is_definition())
         .filter(|symbol| symbol.name.to_ascii_lowercase().contains(&needle))
         .take(limit)
         .cloned()
@@ -361,7 +403,11 @@ fn walk_ts_like(
     in_class: bool,
     symbols: &mut Vec<Symbol>,
 ) {
-    if let Some(symbol) = ts_like_symbol_from_node(node, source, file_id, path, in_class) {
+    if matches!(node.kind(), "lexical_declaration" | "variable_declaration") {
+        if !in_class {
+            symbols.extend(variable_symbols(node, source, file_id, path));
+        }
+    } else if let Some(symbol) = ts_like_symbol_from_node(node, source, file_id, path) {
         symbols.push(symbol);
     }
 
@@ -516,7 +562,6 @@ fn ts_like_symbol_from_node(
     source: &[u8],
     file_id: FileId,
     path: &Utf8PathBuf,
-    in_class: bool,
 ) -> Option<Symbol> {
     let (kind, name) = match node.kind() {
         "function_declaration" => (
@@ -554,7 +599,6 @@ fn ts_like_symbol_from_node(
                 .ok()?
                 .to_string(),
         ),
-        "lexical_declaration" | "variable_declaration" => variable_symbol(node, source, in_class)?,
         _ => return None,
     };
 
@@ -572,28 +616,42 @@ fn ts_like_symbol_from_node(
     })
 }
 
-fn variable_symbol(node: Node, source: &[u8], in_class: bool) -> Option<(SymbolKind, String)> {
-    if in_class {
-        return None;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "variable_declarator" {
-            let name = child
-                .child_by_field_name("name")?
-                .utf8_text(source)
-                .ok()?
-                .to_string();
-            let value_kind = child.child_by_field_name("value").map(|value| value.kind());
-            let kind = match value_kind {
-                Some("arrow_function") | Some("function_expression") => SymbolKind::Function,
-                Some("class") | Some("class_declaration") => SymbolKind::Class,
+/// One symbol per declared name. All of them take the column of the statement,
+/// `export` included: it tells top-level variables from local ones.
+fn variable_symbols(
+    declaration: Node,
+    source: &[u8],
+    file_id: FileId,
+    path: &Utf8PathBuf,
+) -> Vec<Symbol> {
+    let statement = declaration
+        .parent()
+        .filter(|parent| parent.kind() == "export_statement")
+        .unwrap_or(declaration);
+    let column = statement.start_position().column + 1;
+    let mut cursor = declaration.walk();
+    declaration
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "variable_declarator")
+        .filter_map(|declarator| {
+            let name = declarator.child_by_field_name("name")?;
+            let kind = match declarator.child_by_field_name("value").map(|v| v.kind()) {
+                Some("arrow_function" | "function_expression") => SymbolKind::Function,
+                Some("class" | "class_declaration") => SymbolKind::Class,
                 _ => SymbolKind::Variable,
             };
-            return Some((kind, name));
-        }
-    }
-    None
+            Some(Symbol {
+                name: name.utf8_text(source).ok()?.to_string(),
+                kind,
+                file_id,
+                path: path.clone(),
+                line: declarator.start_position().row + 1,
+                column,
+                end_line: declarator.end_position().row + 1,
+                signature_end_line: None,
+            })
+        })
+        .collect()
 }
 
 fn python_symbol_from_node(
@@ -1075,6 +1133,32 @@ fn impl_name(node: Node, source: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exported_variables_are_top_level_and_section_locals_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.ts"),
+            "export const one = 1, two = 2;\nexport const run = () => {\n  const local = 1;\n};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.svelte"),
+            "<script>\n  let top = 1;\n  function go() {\n    let local = 1;\n  }\n</script>\n",
+        )
+        .unwrap();
+        let index = crate::index::ProjectIndex::build(dir.path()).unwrap();
+        let names = |path: &str, all| {
+            super::visible_outline(&index, &path.into(), all)
+                .into_iter()
+                .map(|symbol| symbol.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("a.ts", false), ["one", "two", "run"]);
+        assert_eq!(names("a.ts", true), ["one", "two", "run", "local"]);
+        assert_eq!(names("b.svelte", false), ["B", "<script>", "top", "go"]);
+        assert_eq!(names("b.svelte", true).len(), 5);
+    }
+
     use camino::Utf8PathBuf;
 
     use super::{

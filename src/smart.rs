@@ -124,6 +124,9 @@ fn build_report(
 }
 
 fn language_name(path: &camino::Utf8Path) -> &'static str {
+    if let Some(host) = crate::embedded::host(path) {
+        return host.language;
+    }
     match path.extension() {
         Some("rs") => "Rust",
         Some("ts") | Some("mts") | Some("cts") => "TypeScript",
@@ -146,6 +149,9 @@ fn language_name(path: &camino::Utf8Path) -> &'static str {
 }
 
 fn parser_name(path: &camino::Utf8Path) -> Option<String> {
+    if crate::embedded::host(path).is_some() {
+        return Some("embedded-sections".to_string());
+    }
     match path.extension()? {
         "rs" => Some("tree-sitter-rust".to_string()),
         "ts" | "mts" | "cts" => Some("tree-sitter-typescript".to_string()),

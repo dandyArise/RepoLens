@@ -41,6 +41,20 @@ pub enum ImportKind {
     CInclude,
     CSharpUsing,
     RubyRequire,
+    /// `src` of a script or style in markup.
+    MarkupSource,
+    /// A component used in markup without being imported by the file.
+    ComponentUse,
+}
+
+impl ImportKind {
+    /// Kinds whose `module` follows the JavaScript module resolution.
+    pub fn is_module_specifier(&self) -> bool {
+        matches!(
+            self,
+            Self::EsImport | Self::CommonJsRequire | Self::MarkupSource
+        )
+    }
 }
 
 /// The text printed by `repolens deps`.
@@ -123,19 +137,27 @@ pub fn resolve_relative_ts_js_imports(deps: &mut [FileDeps], files: &[FileEntry]
 
     for file_deps in deps {
         for import in &mut file_deps.imports {
-            if !matches!(
-                import.kind,
-                ImportKind::EsImport | ImportKind::CommonJsRequire
-            ) || !is_relative_specifier(&import.module)
+            let from_web_root =
+                import.kind == ImportKind::MarkupSource && import.module.starts_with('/');
+            if !from_web_root
+                && (!import.kind.is_module_specifier() || !is_relative_specifier(&import.module))
             {
                 continue;
             }
 
             import.resolved_path = None;
             import.resolved_file_id = None;
-            if let Some((path, id)) =
-                resolve_ts_js_specifier(&file_deps.path, &import.module, &by_path)
-            {
+            let hit = if from_web_root {
+                // The web root is the folder of the page, or one above it.
+                file_deps.path.ancestors().skip(1).find_map(|dir| {
+                    let target = dir.join(import.module.trim_start_matches('/'));
+                    resolve_ts_js_target(&file_deps.path, &target, &by_path)
+                })
+            } else {
+                let dir = file_deps.path.parent().unwrap_or(Utf8Path::new(""));
+                resolve_ts_js_target(&file_deps.path, &dir.join(&import.module), &by_path)
+            };
+            if let Some((path, id)) = hit {
                 import.resolved_path = Some(path);
                 import.resolved_file_id = Some(id);
             }
@@ -144,7 +166,8 @@ pub fn resolve_relative_ts_js_imports(deps: &mut [FileDeps], files: &[FileEntry]
 }
 
 /// Resolve Python `import a.b` / `from a.b import c` / `from . import c` to indexed
-/// files. Absolute modules resolve from the repository root (and a `src/` layout);
+/// files. Absolute modules resolve from the folders above the file, nearest first,
+/// up to the repository root (and their `src/` layout);
 /// relative ones from the importing file's package. A `from pkg import sub` whose
 /// `sub` is itself a module resolves to that submodule.
 pub fn resolve_python_imports(deps: &mut [FileDeps], files: &[FileEntry]) {
@@ -240,8 +263,18 @@ fn resolve_python_module(
         if rel.is_empty() {
             return None;
         }
-        bases.push(String::new());
-        bases.push("src".to_string());
+        let mut dir = importer_dir;
+        loop {
+            // A folder that is itself a package is not an import root.
+            if dir.is_empty() || !by_path.contains_key(&format!("{dir}/__init__.py")) {
+                bases.push(dir.to_string());
+                bases.push(format!("{dir}/src").trim_start_matches('/').to_string());
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = dir.rsplit_once('/').map_or("", |(above, _)| above);
+        }
     }
 
     let join = |base: &str, rest: &str| {
@@ -307,10 +340,20 @@ pub fn extract_rust_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Res
 }
 
 pub fn extract_ts_like_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Result<FileDeps> {
+    let tsx = !matches!(path.extension(), Some("ts" | "mts" | "cts"));
+    Ok(FileDeps {
+        file_id,
+        path: path.clone(),
+        imports: extract_ts_like_imports(text, tsx)?,
+    })
+}
+
+pub fn extract_ts_like_imports(text: &str, tsx: bool) -> Result<Vec<ImportRef>> {
     // JSX needs its own grammar; `<T>value` casts are only valid without it.
-    let grammar = match path.extension() {
-        Some("ts" | "mts" | "cts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        _ => tree_sitter_typescript::LANGUAGE_TSX,
+    let grammar = if tsx {
+        tree_sitter_typescript::LANGUAGE_TSX
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT
     };
     let mut parser = Parser::new();
     parser
@@ -321,11 +364,7 @@ pub fn extract_ts_like_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> 
         .ok_or_else(|| anyhow::anyhow!("failed to parse TS/JS file"))?;
     let mut imports = Vec::new();
     walk_ts_like_deps(tree.root_node(), text.as_bytes(), &mut imports);
-    Ok(FileDeps {
-        file_id,
-        path: path.clone(),
-        imports,
-    })
+    Ok(imports)
 }
 
 pub fn extract_python_deps(file_id: FileId, path: &Utf8PathBuf, text: &str) -> Result<FileDeps> {
@@ -725,13 +764,12 @@ pub(crate) fn is_relative_specifier(module: &str) -> bool {
     module.starts_with("./") || module.starts_with("../")
 }
 
-fn resolve_ts_js_specifier(
+fn resolve_ts_js_target(
     from: &Utf8Path,
-    module: &str,
+    target: &Utf8Path,
     by_path: &BTreeMap<Utf8PathBuf, FileId>,
 ) -> Option<(Utf8PathBuf, FileId)> {
-    let base = from.parent().unwrap_or_else(|| Utf8Path::new(""));
-    let requested = normalize_relative_path(&base.join(module))?;
+    let requested = normalize_relative_path(Utf8Path::new(without_query(target.as_str())))?;
     let prefer_javascript = matches!(from.extension(), Some("js" | "jsx" | "mjs" | "cjs"));
     for candidate in ts_js_candidates(&requested, prefer_javascript) {
         if let Some(id) = by_path.get(&candidate) {
@@ -739,6 +777,11 @@ fn resolve_ts_js_specifier(
         }
     }
     None
+}
+
+/// Bundlers accept options after a path: `./icon.svg?raw`.
+pub(crate) fn without_query(module: &str) -> &str {
+    module.split_once('?').map_or(module, |(path, _)| path)
 }
 
 pub(crate) fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<Utf8PathBuf> {
@@ -754,7 +797,17 @@ pub(crate) fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<
         .extension()
         .is_some_and(|ext| extensions.contains(&ext))
     {
-        return vec![path.to_path_buf()];
+        // TypeScript sources import each other under their compiled name.
+        let sources: &[&str] = match path.extension() {
+            Some("js") => &["ts", "tsx"],
+            Some("jsx") => &["tsx"],
+            Some("mjs") => &["mts"],
+            Some("cjs") => &["cts"],
+            _ => &[],
+        };
+        return std::iter::once(path.to_path_buf())
+            .chain(sources.iter().map(|ext| path.with_extension(ext)))
+            .collect();
     }
 
     let mut candidates = vec![path.to_path_buf()];
@@ -762,6 +815,10 @@ pub(crate) fn ts_js_candidates(path: &Utf8Path, prefer_javascript: bool) -> Vec<
         candidates.push(Utf8PathBuf::from(format!("{path}.{ext}")));
     }
     for ext in extensions {
+        candidates.push(path.join(format!("index.{ext}")));
+    }
+    for ext in crate::embedded::component_extensions() {
+        candidates.push(Utf8PathBuf::from(format!("{path}.{ext}")));
         candidates.push(path.join(format!("index.{ext}")));
     }
     candidates
@@ -1349,6 +1406,7 @@ mod tests {
             line_offsets: vec![0],
             mtime_ms: 0,
             hash: String::new(),
+            indexed_at_ms: 0,
         }
     }
 

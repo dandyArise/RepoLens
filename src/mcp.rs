@@ -16,7 +16,9 @@ use crate::index::ProjectIndex;
 use crate::init::codex_config_path;
 use crate::metrics::{self, Baseline, CallDetails};
 use crate::pathing::{canonical_utf8, detect_project_root, is_too_broad_root};
-use crate::{deps, doctor, edit, read, registry, search, snapshot, symbols, usage, watcher};
+use crate::{
+    deps, doctor, edit, freshness, read, registry, search, snapshot, symbols, usage, watcher,
+};
 
 const MAX_CACHED_ROOTS: usize = 4;
 const ROOTS_ENV: &str = "REPOLENS_MCP_ROOTS";
@@ -305,11 +307,18 @@ impl ServerState {
 
     fn open_root(&mut self, root: &Utf8Path) -> Result<()> {
         let key = root_key(root);
+        // Reloading a project must not lose what was seen changing in it.
+        let history = self.watchers.remove(&key).map(|watcher| watcher.state);
+        let before = self.indexes.get(&key).map(watcher::indexed_signature);
         self.forget(&key);
         // Both start before the load, so that no change is missed.
         let mut stamp = snapshot::stamp(root);
-        let live_watcher = watcher::LiveWatcher::new(root);
+        let mut live_watcher = watcher::LiveWatcher::new(root);
         let (index, built) = snapshot::open(root.as_std_path())?;
+        if let (Some(history), Some(before)) = (history, before) {
+            live_watcher.state = history;
+            live_watcher.state.record_difference(&before, &index);
+        }
         if built {
             stamp = snapshot::stamp(root);
         }
@@ -397,6 +406,28 @@ impl ServerState {
         self.indexes
             .get(&key)
             .ok_or_else(|| anyhow!("active workspace is not indexed: {active_root}"))
+    }
+
+    /// The index with the file named by `path` up to date, and that file as the
+    /// index knows it. The last value tells whether it had to be updated.
+    fn index_for_path(&mut self, args: &Value) -> Result<(&ProjectIndex, Utf8PathBuf, bool)> {
+        let path = Utf8Path::new(get_str(args, "path")?);
+        let key = root_key(&self.index_for_args(args)?.root);
+        let index = self
+            .indexes
+            .get_mut(&key)
+            .ok_or_else(|| anyhow!("active workspace is not indexed"))?;
+        let (relative, change) = freshness::sync(index, path)?;
+        if let (Some(kind), Some(watcher)) = (change, self.watchers.get_mut(&key)) {
+            watcher
+                .state
+                .record(vec![watcher::change(relative.as_str(), kind)]);
+        }
+        Ok((index, relative, change.is_some()))
+    }
+
+    fn live_watcher(&self) -> Option<&watcher::LiveWatcher> {
+        self.watchers.get(&root_key(self.active_root.as_ref()?))
     }
 
     fn allowed_root(&self, root: &Path) -> Result<Utf8PathBuf> {
@@ -632,8 +663,8 @@ fn tools() -> Vec<Value> {
     vec![
         tool(
             "repolens_status",
-            "Return index status.",
-            schema(json!({})),
+            "Return index status and when it was last updated. With path, tell whether and when that file was indexed, or why it is not.",
+            schema(json!({"path": {"type": "string"}})),
         ),
         tool(
             "repolens_switch_workspace",
@@ -652,7 +683,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_search",
-            "Case-insensitive text search of indexed content. Code ranks before docs and data; long lines are clipped around the match. Use glob (e.g. '*.py', 'src/**/*.rs') to restrict paths.",
+            "Case-insensitive text search of indexed content. Code ranks before docs and data; long lines are clipped around the match. Files matched by name come first, marked matched=file_name; when nothing matches exactly, the closest lines are marked matched=approximate. Use glob (e.g. '*.py', 'src/**/*.rs') to restrict paths.",
             schema(json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 0}, "glob": {"type": "string"}})).required(["query"]),
         ),
         tool(
@@ -672,7 +703,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_outline",
-            "Return symbols in one indexed file. Variables nested in functions are omitted unless all is true.",
+            "Return symbols in one indexed file, including the sections, scripts and components of Vue, Svelte, Astro and HTML files. Variables nested in functions are omitted unless all is true.",
             schema(json!({"path": {"type": "string"}, "all": {"type": "boolean"}})).required(["path"]),
         ),
         tool(
@@ -697,7 +728,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "repolens_changes",
-            "Return latest watcher sequence and changed paths.",
+            "Return the files recently created, modified or removed, latest first.",
             schema(json!({})),
         ),
     ]
@@ -903,6 +934,10 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                 "allowed_roots": state.allowed_roots()
             })
         }
+        "repolens_status" if args.get("path").is_some_and(|path| !path.is_null()) => {
+            let (index, path, updated) = state.index_for_path(&args)?;
+            json!(freshness::describe(index, path, updated)?)
+        }
         "repolens_status" => {
             state.refresh_allowed_roots();
             let (
@@ -915,6 +950,7 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                 deps_files,
                 deps_forward,
                 deps_reverse,
+                indexed_at,
             ) = {
                 let index = state.index_for_args(&args)?;
                 (
@@ -927,6 +963,7 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                     index.deps.len(),
                     index.deps_forward.len(),
                     index.deps_reverse.len(),
+                    index.indexed_at_ms().map(usage::format_unix_ms),
                 )
             };
             json!({
@@ -942,7 +979,9 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
                 "symbol_names": symbol_names,
                 "deps_files": deps_files,
                 "deps_forward": deps_forward,
-                "deps_reverse": deps_reverse
+                "deps_reverse": deps_reverse,
+                "indexed_at": indexed_at,
+                "watching": state.live_watcher().map(watcher::LiveWatcher::mode)
             })
         }
         "repolens_snapshot" => {
@@ -953,7 +992,7 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             let index = state.index_for_args(&args)?;
             let limit = get_usize(&args, "limit")?.unwrap_or(200);
             json!(index.files.iter().take(limit).map(|file| {
-                json!({"path": file.path, "lines": file.lines, "bytes": file.bytes, "hash": file.hash})
+                json!({"path": file.path, "lines": file.lines, "bytes": file.bytes, "hash": file.hash, "indexed_at": usage::format_unix_ms(file.indexed_at_ms)})
             }).collect::<Vec<_>>())
         }
         "repolens_search" => {
@@ -977,14 +1016,10 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             )
         }
         "repolens_outline" => {
-            let index = state.index_for_args(&args)?;
-            let path = Utf8PathBuf::from(get_str(&args, "path")?);
+            let (index, path, _) = state.index_for_path(&args)?;
+            let path = freshness::check_indexed(index, &path)?;
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-            let mut outline = symbols::outline(index, &path);
-            if !all {
-                outline.retain(|symbol| !symbols::is_local_variable(symbol));
-            }
-            json!(outline)
+            json!(symbols::visible_outline(index, &path, all))
         }
         "repolens_symbol" => {
             let index = state.index_for_args(&args)?;
@@ -993,13 +1028,13 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             json!(symbols::find(index, name, limit))
         }
         "repolens_deps" => {
-            let index = state.index_for_args(&args)?;
-            let path = Utf8PathBuf::from(get_str(&args, "path")?);
+            let (index, path, _) = state.index_for_path(&args)?;
+            let path = freshness::check_indexed(index, &path)?;
             json!(deps::deps_for_file(index, &path))
         }
         "repolens_rdeps" => {
-            let index = state.index_for_args(&args)?;
-            let path = Utf8PathBuf::from(get_str(&args, "path")?);
+            let (index, path, _) = state.index_for_path(&args)?;
+            let path = freshness::check_indexed(index, &path)?;
             json!(deps::reverse_deps_for_file(index, &path))
         }
         "repolens_edit" => {
@@ -1021,8 +1056,12 @@ fn call_tool_raw_inner(state: &mut ServerState, name: &str, args: Value) -> Resu
             )?)
         }
         "repolens_changes" => {
-            let index = state.index_for_args(&args)?;
-            json!(watcher::read_state(&index.root)?)
+            let root = state.index_for_args(&args)?.root.clone();
+            let live = state
+                .live_watcher()
+                .map(|watcher| watcher.state.clone())
+                .unwrap_or_default();
+            json!(watcher::latest_state(&root, live)?)
         }
         "repolens_bundle" => {
             let workspace_root = workspace_root_arg(&args)?.map(str::to_owned);
@@ -1106,20 +1145,10 @@ fn suggest_paths(
     let missing = error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    let Some(name) = path.file_name().filter(|_| missing) else {
+    if !missing {
         return error;
-    };
-    let matches = index
-        .files
-        .iter()
-        .filter(|file| {
-            file.path
-                .file_name()
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-        })
-        .take(3)
-        .map(|file| file.path.as_str())
-        .collect::<Vec<_>>();
+    }
+    let matches = freshness::same_name(index, path);
     if matches.is_empty() {
         anyhow!("{error}: file not found")
     } else {
@@ -1386,10 +1415,44 @@ mod tests {
         assert!(state.indexes.is_empty());
     }
 
+    #[test]
+    fn new_files_are_served_at_once_and_changes_are_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("App.vue"),
+            "<template><Side/></template>\n",
+        )
+        .unwrap();
+        let mut state = ServerState::with_allowed_roots(temp.path(), []).unwrap();
+        let mut call =
+            |tool: &str, args: super::Value| super::call_tool_raw(&mut state, tool, args);
+        let status = call("repolens_status", json!({})).unwrap();
+        assert!(status["indexed_at"].is_string() && status["watching"].is_string());
+
+        fs::write(
+            temp.path().join("Side.vue"),
+            "<script setup lang=\"ts\">\nconst open = 1\n</script>\n",
+        )
+        .unwrap();
+        let outline = call("repolens_outline", json!({"path": "Side.vue"})).unwrap();
+        assert_eq!(outline.as_array().unwrap().len(), 3);
+        let importers = call("repolens_rdeps", json!({"path": "Side.vue"})).unwrap();
+        assert!(importers.to_string().contains("App.vue"));
+        let changes = call("repolens_changes", json!({})).unwrap();
+        assert_eq!(changes["changes"][0]["path"], "Side.vue");
+        assert_eq!(changes["changes"][0]["kind"], "create");
+
+        let file = call("repolens_status", json!({"path": "Side.vue"})).unwrap();
+        assert_eq!(file["indexed"], true);
+        let missing = call("repolens_outline", json!({"path": "ui/Side.vue"})).unwrap_err();
+        assert!(missing.to_string().contains("did you mean: Side.vue"));
+    }
+
     fn await_search(state: &mut ServerState, query: &str, expected: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let hits = super::search_tool(state, &json!({"query": query})).unwrap();
+            let mut hits = super::search_tool(state, &json!({"query": query})).unwrap();
+            hits.retain(|hit| hit.matched.is_none());
             if hits.len() == expected {
                 return;
             }

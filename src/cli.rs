@@ -29,11 +29,14 @@ pub enum Command {
         #[arg(default_value = ".")]
         root: PathBuf,
     },
-    /// Show index statistics (files, words, symbols, deps)
+    /// Show index statistics (files, words, symbols, deps) and its last update
     Status {
         /// Repository root
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// Report one file instead: whether and when it was indexed, or why it is not
+        #[arg(long)]
+        file: Option<Utf8PathBuf>,
     },
     /// Show the saved index files on disk (paths, sizes, format version)
     Snapshot {

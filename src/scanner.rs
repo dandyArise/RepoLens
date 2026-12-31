@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use camino::Utf8Path;
 use ignore::WalkBuilder;
 
 use crate::config::Config;
@@ -96,6 +97,58 @@ fn source_files_targeted(
     files.sort();
 
     Ok(files)
+}
+
+/// Why an existing file is left out of the index; `None` when it is missing.
+pub fn exclusion_reason(root: &Utf8Path, relative: &Utf8Path, config: &Config) -> Option<String> {
+    let path = root.join(relative);
+    let metadata = std::fs::metadata(&path).ok()?;
+    let part = |test: &dyn Fn(&str) -> bool| relative.iter().find(|name| test(name));
+    if !config.allow_sensitive
+        && (security::is_sensitive_path(path.as_std_path())
+            || part(&security::is_sensitive_name).is_some())
+    {
+        return Some("sensitive name".to_owned());
+    }
+    if let Some(name) = part(&|name| SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))) {
+        return Some(format!("{name} is always skipped"));
+    }
+    if metadata.is_dir() {
+        return Some("it is a folder".to_owned());
+    }
+    if !config.include_hidden && part(&|name| name.starts_with('.')).is_some() {
+        return Some("hidden file or folder".to_owned());
+    }
+    if is_generated_name(relative.file_name().unwrap_or_default()) {
+        return Some("generated file".to_owned());
+    }
+    if metadata.len() > config.max_file_size {
+        return Some(format!(
+            "{} bytes, over the limit of {}",
+            metadata.len(),
+            config.max_file_size
+        ));
+    }
+    Some(match std::fs::read(&path) {
+        Err(error) => format!("not readable: {error}"),
+        Ok(bytes) if looks_binary(&bytes) => "binary file".to_owned(),
+        Ok(bytes) if looks_minified(&bytes) => "minified file".to_owned(),
+        Ok(_) => "excluded by an ignore file".to_owned(),
+    })
+}
+
+/// Whether the index takes a file the scanner lists. Reads no more than the
+/// start of a binary file.
+pub fn has_source_content(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(8192).read_to_end(&mut bytes)?;
+    if looks_binary(&bytes) {
+        return Ok(false);
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(!looks_minified(&bytes))
 }
 
 /// Denied for good, unlike a file briefly locked by another program.
